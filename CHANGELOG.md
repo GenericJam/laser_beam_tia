@@ -5,6 +5,13 @@ All notable changes to `laser_beam_tia` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-15
+
+### Added
+- **Incremental manifest patching (`LaserBeamTia.Manifest.patch/3`, `mix laser_beam_tia.merge --patch --base ... --prune-missing`):** Replaces updated test entries in place (removing stale edges instead of unioning), refreshes `compile_dependents`, and automatically prunes deleted `*_test.exs` files — keeping indexes fresh after every merge without requiring nightly full rebuilds.
+- **Self-updating local loop (`mix test.tia --update` and `config :laser_beam_tia, auto_update: true`):** Records the initial index automatically on first run if missing, then runs only impacted tests and patches their entries in place.
+- **One-command drop-in setup (`mix laser_beam_tia.init`):** Updates `.gitignore` and optionally generates a self-updating `.github/workflows/laser_beam_tia.yml` (`--ci github --rebuild-schedule weekly|nightly|off`) using incremental post-merge patching plus configurable off-minute full rebuild schedules.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

@@ -56,7 +56,7 @@ Head-to-head **v2 (module-level)** vs **v3 (function-level MFA)** on 8 consecuti
 
 ---
 
-## Installation
+## Drop-In Setup (2 Minutes)
 
 Add `laser_beam_tia` to your `deps` in `mix.exs` (zero runtime dependencies; never shipped in releases):
 
@@ -68,7 +68,22 @@ def deps do
 end
 ```
 
-Add `.laser_beam_tia/` to your `.gitignore`.
+Run the one-command initializer:
+
+```console
+mix laser_beam_tia.init              # adds .laser_beam_tia/ to .gitignore
+mix laser_beam_tia.init --ci github  # also generates a self-updating GitHub Actions workflow
+                                     # (--rebuild-schedule weekly | nightly | off)
+```
+
+Then just use `mix test.tia` locally:
+
+```console
+mix test.tia --update          # records initial index on first run; after that, runs only impacted
+                               # tests and incrementally patches their entries in place!
+mix test.tia                   # read-only selective run against current index
+mix test.tia --dry-run         # print selected test files, hit signals, and any uncovered functions
+```
 
 For opt-in unit recording inside an existing `mix test` invocation, optionally add one line at the bottom of `test/test_helper.exs` (complete no-op unless `LASER_BEAM_TIA_OUT` and `LASER_BEAM_TIA_UNIT` are set; strictly non-fatal on errors):
 
@@ -83,7 +98,8 @@ LaserBeamTia.ExUnit.maybe_record()
 ### Zero-config runner (`mix test.tia`)
 
 ```console
-mix test.tia --record          # Record per-file MFA manifest to .laser_beam_tia/manifest.json
+mix test.tia --update          # Run impacted tests and incrementally patch .laser_beam_tia/manifest.json
+mix test.tia --record          # Force a full clean per-file baseline rebuild
 mix test.tia                   # Run impacted tests for local working-tree edits (fail-fast ordered)
 mix test.tia --ci              # Run impacted tests for origin/main...HEAD
 mix test.tia --dry-run         # Print selected test files, hit signals, and any uncovered functions
@@ -94,6 +110,7 @@ Optional project defaults in `config/test.exs`:
 ```elixir
 config :laser_beam_tia,
   base: "origin/main",
+  auto_update: true,
   always_run: ["test/architecture_test.exs"],
   fallback_paths: ["priv/static/"]
 ```
@@ -108,10 +125,15 @@ mix laser_beam_tia.record --per-file --out tmp/tia/manifest.json -- test/
 
 Supports `--partitions N` (with `MIX_TEST_PARTITION`), `--failed-out <path>`, `--no-deps-check`, `--no-compile`, and standard ExUnit flags (`--exclude`, `--include`, `--only`, `--seed`, `--timeout`).
 
-### 2. Merge partial shard manifests
+### 2. Merge or incrementally patch manifests
 
 ```console
+# Full merge across shards:
 mix laser_beam_tia.merge --out tmp/tia/manifest.json tmp/tia/*.json
+
+# Incremental post-merge patch (replaces updated test entries + prunes deleted test files):
+mix laser_beam_tia.merge --patch --base tmp/tia/manifest.json --prune-missing \
+  --out tmp/tia/manifest.json tmp/tia/delta.json
 ```
 
 ### 3. Select impacted tests

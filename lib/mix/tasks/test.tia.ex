@@ -11,22 +11,33 @@ defmodule Mix.Tasks.Test.Tia do
   ## Run only impacted tests (fail-fast ordered, auto-routing new tests)
 
       mix test.tia                              # local working-tree diff vs origin/main
+      mix test.tia --update                     # run impacted tests AND incrementally patch manifest
       mix test.tia --base origin/main --ci      # committed diff origin/main...HEAD (for CI)
       mix test.tia --dry-run                    # print selected files and uncovered functions
       mix test.tia -- --max-cases 4             # forward extra flags after `--` to `mix test`
 
-  Defaults to `.laser_beam_tia/manifest.json` (add `.laser_beam_tia/` to `.gitignore`, or
-  override via `--manifest <path>`). Project defaults can also be configured in `config/test.exs`:
+  Defaults to `.laser_beam_tia/manifest.json` (add `.laser_beam_tia/` to `.gitignore`, or run
+  `mix laser_beam_tia.init`). Project defaults can also be configured in `config/test.exs`:
 
       config :laser_beam_tia,
         base: "origin/main",
+        auto_update: true,
         always_run: ["test/architecture_test.exs"],
         fallback_paths: ["priv/static/"]
   """
 
   use Mix.Task
 
-  alias LaserBeamTia.{CLI, DiffClassifier, Git, Identifiers, Manifest, Selector}
+  alias LaserBeamTia.{
+    CLI,
+    DiffClassifier,
+    Git,
+    Identifiers,
+    Manifest,
+    PerFile,
+    Recorder,
+    Selector
+  }
 
   @preferred_cli_env :test
   @default_manifest ".laser_beam_tia/manifest.json"
@@ -38,6 +49,7 @@ defmodule Mix.Tasks.Test.Tia do
     {opts, extra} =
       CLI.parse_strict!(tia_args,
         record: :boolean,
+        update: :boolean,
         manifest: :string,
         base: :string,
         head: :string,
@@ -59,20 +71,38 @@ defmodule Mix.Tasks.Test.Tia do
   end
 
   defp run_selective(manifest_path, opts, forwarded) do
+    update? =
+      Keyword.get(opts, :update, Application.get_env(:laser_beam_tia, :auto_update, false))
+
+    dry_run? = Keyword.get(opts, :dry_run, false)
+
     case Manifest.read(manifest_path) do
       {:error, _reason} ->
-        Mix.shell().info(
-          "[laser_beam_tia] No valid manifest at #{manifest_path}; running full suite (run `mix test.tia --record` to create one)."
-        )
-
-        unless Keyword.get(opts, :dry_run, false), do: Mix.Task.run("test", forwarded)
+        handle_missing_manifest(manifest_path, update?, dry_run?, forwarded)
 
       {:ok, manifest} ->
-        execute_selection(manifest, opts, forwarded)
+        execute_selection(manifest, manifest_path, update?, dry_run?, opts, forwarded)
     end
   end
 
-  defp execute_selection(manifest, opts, forwarded) do
+  defp handle_missing_manifest(manifest_path, true, false, forwarded) do
+    Mix.shell().info(
+      "[laser_beam_tia] No manifest at #{manifest_path}; recording initial baseline..."
+    )
+
+    Mix.Task.run("laser_beam_tia.record", ["--per-file", "--out", manifest_path, "--" | forwarded])
+  end
+
+  defp handle_missing_manifest(manifest_path, _update?, dry_run?, forwarded) do
+    Mix.shell().info(
+      "[laser_beam_tia] No valid manifest at #{manifest_path}; running full suite " <>
+        "(run `mix test.tia --record` or `mix test.tia --update` to create one)."
+    )
+
+    unless dry_run?, do: Mix.Task.run("test", forwarded)
+  end
+
+  defp execute_selection(manifest, manifest_path, update?, dry_run?, opts, forwarded) do
     ctx = build_selection_context(opts)
     classification = classify_changes(ctx)
 
@@ -82,11 +112,61 @@ defmodule Mix.Tasks.Test.Tia do
         always_run_tests: ctx.always_run_tests
       )
 
-    dry_run? = Keyword.get(opts, :dry_run, false)
     report_selection(selection, map_size(manifest.units), dry_run?)
 
     unless dry_run? do
-      dispatch_mix_test(selection, forwarded)
+      dispatch_run(selection, manifest, manifest_path, ctx.project_cwd, update?, forwarded)
+    end
+  end
+
+  defp dispatch_run(selection, manifest, manifest_path, project_cwd, true, forwarded) do
+    case selection do
+      %{mode: :full_fallback} ->
+        Mix.Task.run("laser_beam_tia.record", [
+          "--per-file",
+          "--out",
+          manifest_path,
+          "--" | forwarded
+        ])
+
+      %{selected_test_files: []} ->
+        patched = Manifest.patch(manifest, Manifest.new(%{}), prune_cwd: project_cwd)
+        Manifest.write!(patched, manifest_path)
+        Mix.shell().info("[laser_beam_tia] 0 impacted test files; manifest pruned.")
+
+      %{selected_test_files: files} ->
+        record_and_patch(files, manifest, manifest_path, project_cwd)
+    end
+  end
+
+  defp dispatch_run(selection, _manifest, _manifest_path, _project_cwd, false, forwarded) do
+    dispatch_mix_test(selection, forwarded)
+  end
+
+  defp record_and_patch(files, base_manifest, manifest_path, project_cwd) do
+    apps = CLI.default_apps()
+    Recorder.enable_coverage_mode()
+    Mix.Task.run("app.start", [])
+    ecto_events = Recorder.discover_ecto_events(apps)
+
+    result =
+      PerFile.record_files(files,
+        apps: apps,
+        ecto_events: ecto_events,
+        cwd: project_cwd,
+        git_sha: Git.head_sha(project_cwd)
+      )
+
+    if result.counts.failures == 0 do
+      patched = Manifest.patch(base_manifest, result.manifest, prune_cwd: project_cwd)
+      Manifest.write!(patched, manifest_path)
+
+      Mix.shell().info(
+        "[laser_beam_tia] patched #{length(files)} test file(s) -> #{manifest_path} " <>
+          "(#{map_size(patched.units)} total)"
+      )
+    else
+      System.at_exit(fn _ -> exit({:shutdown, 2}) end)
     end
   end
 

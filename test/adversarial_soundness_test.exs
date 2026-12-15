@@ -13,6 +13,7 @@ defmodule LaserBeamTia.AdversarialSoundnessTest do
     SqlTables
   }
 
+  alias Mix.Tasks.LaserBeamTia.{Init, Merge}
   alias Mix.Tasks.LaserBeamTia.Select, as: SelectTask
 
   test "SqlTables handles AshPostgres UUID/hyphenated tenant schemas, triggers, policies, and iodata" do
@@ -310,6 +311,137 @@ defmodule LaserBeamTia.AdversarialSoundnessTest do
     File.write!(Path.join(dir, "test/sample_test.exs"), "")
 
     assert PerFile.expand_test_files(["test"], cwd: dir) == ["test/sample_test.exs"]
+  end
+
+  test "Manifest.patch and mix laser_beam_tia.merge --patch replace updated entries and prune deleted tests" do
+    dir = make_tmp_dir("patch")
+    File.mkdir_p!(Path.join(dir, "test"))
+    File.write!(Path.join(dir, "test/kept_test.exs"), "")
+    File.write!(Path.join(dir, "test/updated_test.exs"), "")
+
+    base =
+      Manifest.new(
+        %{
+          "test/kept_test.exs" => %{
+            modules: ["MyApp.Kept"],
+            functions: ["MyApp.Kept.run/0"],
+            config_keys: [],
+            db_tables: [],
+            files_read: [],
+            test_files: ["test/kept_test.exs"],
+            duration_ms: 10
+          },
+          "test/updated_test.exs" => %{
+            modules: ["MyApp.Stale", "MyApp.Active"],
+            functions: ["MyApp.Stale.old/0", "MyApp.Active.go/0"],
+            config_keys: [],
+            db_tables: ["old_table"],
+            files_read: [],
+            test_files: ["test/updated_test.exs"],
+            duration_ms: 20
+          },
+          "test/deleted_test.exs" => %{
+            modules: ["MyApp.Gone"],
+            functions: [],
+            config_keys: [],
+            db_tables: [],
+            files_read: [],
+            test_files: ["test/deleted_test.exs"],
+            duration_ms: 5
+          }
+        },
+        git_sha: "old_sha",
+        compile_dependents: %{"MyApp.StaleMacro" => ["MyApp.Gone"]}
+      )
+
+    delta =
+      Manifest.new(
+        %{
+          "test/updated_test.exs" => %{
+            modules: ["MyApp.Active"],
+            functions: ["MyApp.Active.go/0"],
+            config_keys: [],
+            db_tables: ["new_table"],
+            files_read: [],
+            test_files: ["test/updated_test.exs"],
+            duration_ms: 15
+          }
+        },
+        git_sha: "new_sha",
+        compile_dependents: %{"MyApp.FreshMacro" => ["MyApp.Active"]}
+      )
+
+    base_path = Path.join(dir, "base.json")
+    delta_path = Path.join(dir, "delta.json")
+    out_path = Path.join(dir, "out.json")
+    Manifest.write!(base, base_path)
+    Manifest.write!(delta, delta_path)
+
+    ExUnit.CaptureIO.capture_io(fn ->
+      Merge.run([
+        "--patch",
+        "--base",
+        base_path,
+        "--prune-missing",
+        "--cwd",
+        dir,
+        "--out",
+        out_path,
+        delta_path
+      ])
+    end)
+
+    assert {:ok, patched} = Manifest.read(out_path)
+    assert patched.git_sha == "new_sha"
+
+    assert Map.keys(patched.units) |> Enum.sort() == [
+             "test/kept_test.exs",
+             "test/updated_test.exs"
+           ]
+
+    # Replaced (not unioned!) so stale edges vanished cleanly
+    assert patched.units["test/updated_test.exs"].modules == ["MyApp.Active"]
+    assert patched.units["test/updated_test.exs"].db_tables == ["new_table"]
+    assert patched.compile_dependents == %{"MyApp.FreshMacro" => ["MyApp.Active"]}
+  end
+
+  test "mix laser_beam_tia.init updates .gitignore idempotently and generates self-updating GitHub workflow" do
+    dir = make_tmp_dir("init")
+    File.write!(Path.join(dir, ".gitignore"), "_build/\n")
+
+    ExUnit.CaptureIO.capture_io(fn ->
+      Init.run([
+        "--ci",
+        "github",
+        "--rebuild-schedule",
+        "weekly",
+        "--always-run",
+        "test/arch_test.exs",
+        "--cwd",
+        dir
+      ])
+    end)
+
+    gitignore = File.read!(Path.join(dir, ".gitignore"))
+    assert gitignore =~ ".laser_beam_tia/"
+
+    wf = File.read!(Path.join(dir, ".github/workflows/laser_beam_tia.yml"))
+    assert wf =~ "23 8 * * 0"
+    assert wf =~ "mix laser_beam_tia.merge --patch"
+    assert wf =~ "--prune-missing"
+    assert wf =~ "--always-run \"test/arch_test.exs\""
+
+    # Second run is idempotent and does not duplicate .gitignore entry
+    ExUnit.CaptureIO.capture_io(fn ->
+      Init.run(["--ci", "github", "--cwd", dir])
+    end)
+
+    gitignore2 = File.read!(Path.join(dir, ".gitignore"))
+    assert length(String.split(gitignore2, ".laser_beam_tia/")) == 2
+
+    assert_raise Mix.Error, ~r/invalid --rebuild-schedule/, fn ->
+      Init.run(["--ci", "github", "--rebuild-schedule", "hourly", "--cwd", dir])
+    end
   end
 
   defp make_tmp_dir(tag) do

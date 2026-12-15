@@ -1,7 +1,7 @@
 defmodule LaserBeamTia.MixProject do
   use Mix.Project
 
-  @version "0.3.0"
+  @version "0.3.1"
   @source_url "https://github.com/Trellys-LLC/laser_beam_tia"
 
   def project do
@@ -66,6 +66,7 @@ defmodule LaserBeamTia.MixProject do
         ],
         "Mix Tasks": [
           Mix.Tasks.Test.Tia,
+          Mix.Tasks.LaserBeamTia.Init,
           Mix.Tasks.LaserBeamTia.Record,
           Mix.Tasks.LaserBeamTia.Merge,
           Mix.Tasks.LaserBeamTia.Select

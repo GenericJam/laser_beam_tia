@@ -99,6 +99,68 @@ defmodule LaserBeamTia.Manifest do
     new(units, git_sha: git_sha, compile_dependents: compile_dependents)
   end
 
+  @doc """
+  Incrementally patches `base` with fresh per-unit recordings from `delta` (replacing updated
+  entries in place so stale module/function/table edges are removed rather than unioned).
+
+  When `delta.compile_dependents` is non-empty, it replaces `base.compile_dependents` with the
+  current complete `compile.elixir` graph.
+
+  ## Options
+  - `:git_sha` — override commit SHA (defaults to `delta.git_sha || base.git_sha`).
+  - `:prune_cwd` — when provided, drops per-file units whose `*_test.exs` file no longer exists
+    on disk under `prune_cwd` and removes deleted paths from `test_files`.
+  """
+  @spec patch(t(), t(), keyword()) :: t()
+  def patch(base, delta, opts \\ []) when is_map(base) and is_map(delta) do
+    git_sha = Keyword.get(opts, :git_sha) || Map.get(delta, :git_sha) || Map.get(base, :git_sha)
+    prune_cwd = Keyword.get(opts, :prune_cwd)
+
+    merged_units =
+      base
+      |> Map.get(:units, %{})
+      |> Map.merge(Map.get(delta, :units, %{}))
+      |> maybe_prune_units(prune_cwd)
+
+    delta_deps = Map.get(delta, :compile_dependents, %{})
+
+    compile_dependents =
+      if map_size(delta_deps) > 0 do
+        delta_deps
+      else
+        Map.get(base, :compile_dependents, %{})
+      end
+
+    new(merged_units, git_sha: git_sha, compile_dependents: compile_dependents)
+  end
+
+  defp maybe_prune_units(units, nil), do: units
+
+  defp maybe_prune_units(units, cwd) when is_binary(cwd) do
+    Enum.reduce(units, %{}, fn {unit, entry}, acc ->
+      prune_single_unit(acc, unit, entry, cwd)
+    end)
+  end
+
+  defp prune_single_unit(acc, unit, entry, cwd) do
+    if String.ends_with?(unit, "_test.exs") and not File.regular?(Path.join(cwd, unit)) do
+      acc
+    else
+      keep_or_drop_unit(acc, unit, entry, cwd)
+    end
+  end
+
+  defp keep_or_drop_unit(acc, unit, entry, cwd) do
+    orig_files = field(entry, :test_files)
+    kept_files = Enum.filter(orig_files, &File.regular?(Path.join(cwd, &1)))
+
+    if orig_files != [] and kept_files == [] do
+      acc
+    else
+      Map.put(acc, unit, Map.put(entry, :test_files, kept_files))
+    end
+  end
+
   defp normalize_entry(entry) do
     %{
       modules: entry |> field(:modules) |> sort_uniq_strings(),
