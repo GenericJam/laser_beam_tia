@@ -16,22 +16,28 @@
 
 ---
 
-## Real-World Benchmarks (Dogfooded on Production Ash + Ecto Repo)
+## Real-World Benchmarks (Dogfooded on Production Ash + Ecto Repos)
 
-Measured on a 365-file Elixir 1.19 / OTP 28 Ash + Ecto codebase (`6` CI shards, `203` compile-graph nodes):
+Measured on two production Elixir 1.19 / OTP 28 Ash + Ecto repositories — **Grimoire** (`368` test files, `181,267` recorded MFA call edges, `204` compile-graph nodes) and **Trellys Engine** (`4,792` BEAM modules, `2,306` test files, `1,180` compile-graph nodes):
 
 | Metric | Measured Result |
 |---|---|
 | JIT counter read across 872 loaded modules | **~4.5 ms** |
-| Single-VM per-file recording overhead (`9` files, `279` tests) | **<5.6 s** total (incl. VM boot + DB seed) |
-| Manifest merge (`11` shard files → `365` per-file entries) | **<0.5 s** |
-| Real PR skip rates (shadow mode, `0` missed failures) | **66.6% – 99.7%** skipped |
+| ExUnit runtime overhead (`120` files / `1,452` tests on `4,792`-module app) | **+0.2 s (+1.4%)** with pre-boot `:function_counters` |
+| Manifest merge (`11` shard files → `368` per-file MFA entries) | **<0.5 s** |
+| Real PR skip rates across 8 consecutive PRs (`0` missed failures) | **65.8% – 99.7%** skipped (**71.3%** avg) |
 
-Sample live PR shadow results (`0` missed failures):
-- New script + new test file: **`1/366` targets (`99.7%` skipped)**
-- Trigger / domain logic PR: **`58/365` targets (`84.1%` skipped)**
-- Shared domain workflow PR: **`110/365` targets (`69.9%` skipped)**
-- Multi-domain orchestration PR: **`122/365` targets (`66.6%` skipped)**
+Head-to-head **v2 (module-level)** vs **v3 (function-level MFA)** on real merged PRs (`0` missed failures):
+
+| PR | Change | v2 (Module) | v3 (Function MFA) | Sequential Test Time |
+|---|---|---|---|---|
+| `#321` | CLI script + new test | `1/368` (`99.7%` skip) | **`1/368` (`99.7%` skip)** | **0.3 s** |
+| `#319` | `Walk.Trigger` confidence spectrum | `59/368` (`84.0%` skip) | **`5/368` (`98.6%` skip, -54)** | **15.5 s** |
+| `#313` | System 1 fallback chain | `6/368` (`98.4%` skip) | **`6/368` (`98.4%` skip)** | **12.5 s** |
+| `#314` | `report_broken_check` Findings | `204/368` (`44.6%` skip) | **`108/368` (`70.7%` skip, -96)** | `788.0 s` |
+| `#320` | `Walk.Brief` lean briefs | `111/368` (`69.8%` skip) | **`111/368` (`69.8%` skip)** + caught 2 untested fns | `788.5 s` |
+| `#322` | `SpecialistCouncil` validation | `123/368` (`66.6%` skip) | **`119/368` (`67.7%` skip, -4)** | `678.1 s` |
+| `#317` | 45-file `DecisionModel` refactor | `126/368` (`65.8%` skip) | **`126/368` (`65.8%` skip)** | `869.3 s` |
 
 ---
 
