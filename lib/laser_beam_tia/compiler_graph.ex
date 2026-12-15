@@ -184,13 +184,7 @@ defmodule LaserBeamTia.CompilerGraph do
     end
   end
 
-  # Skip 1-hop macro-helper expansion across massive runtime hubs (e.g. Phoenix Router / Endpoint /
-  # Application) whose runtime_references fan out to hundreds of unrelated LiveViews or domains.
-  @max_macro_hub_runtime_refs 30
-
   defp extract_from_sources(sources, cwd, app_mod_set) do
-    lib_runtime_by_mod = collect_lib_runtime_refs(sources, app_mod_set)
-
     Enum.reduce(sources, empty_graph(), fn {src_path, tuple}, acc ->
       defined = source_defined_modules(tuple)
 
@@ -202,59 +196,25 @@ defmodule LaserBeamTia.CompilerGraph do
         external_paths = source_external_paths(tuple, cwd)
 
         acc
-        |> maybe_add_lib_compile_edges(
-          src_path,
-          tuple,
-          defined_names,
-          app_mod_set,
-          lib_runtime_by_mod
-        )
+        |> maybe_add_lib_compile_edges(src_path, tuple, defined_names, app_mod_set)
         |> add_per_module(:compile_env_by_module, defined_names, compile_env_keys)
         |> add_per_module(:external_resources_by_module, defined_names, external_paths)
       end
     end)
   end
 
-  defp maybe_add_lib_compile_edges(
-         acc,
-         src_path,
-         tuple,
-         defined_names,
-         app_mod_set,
-         runtime_by_mod
-       ) do
+  defp maybe_add_lib_compile_edges(acc, src_path, tuple, defined_names, app_mod_set) do
     if test_source_path?(src_path) do
       acc
     else
       compile_refs = source_compile_refs(tuple, app_mod_set)
       export_refs = source_export_refs(tuple, app_mod_set)
-      macro_helpers = one_hop_macro_helpers(compile_refs, runtime_by_mod)
-      all_refs = Enum.uniq(compile_refs ++ export_refs ++ macro_helpers)
+      all_refs = Enum.uniq(compile_refs ++ export_refs)
 
       acc
       |> add_dependents(:compile_dependents, all_refs, defined_names)
       |> add_sibling_edges(defined_names)
     end
-  end
-
-  defp collect_lib_runtime_refs(sources, app_mod_set) do
-    sources
-    |> Enum.reject(fn {src_path, _tuple} -> test_source_path?(src_path) end)
-    |> Enum.reduce(%{}, fn {_src_path, tuple}, acc ->
-      defined = source_defined_modules(tuple)
-      rrefs = source_runtime_refs(tuple, app_mod_set)
-
-      Enum.reduce(defined, acc, fn mod, inner ->
-        Map.update(inner, mod, rrefs, &Enum.uniq(&1 ++ rrefs))
-      end)
-    end)
-  end
-
-  defp one_hop_macro_helpers(compile_refs, runtime_by_mod) do
-    Enum.flat_map(compile_refs, fn mod ->
-      refs = Map.get(runtime_by_mod, mod, [])
-      if length(refs) <= @max_macro_hub_runtime_refs, do: refs, else: []
-    end)
   end
 
   defp test_source_path?(path) when is_binary(path) do
@@ -334,13 +294,6 @@ defmodule LaserBeamTia.CompilerGraph do
   end
 
   defp source_export_refs(_, _), do: []
-
-  defp source_runtime_refs(tuple, app_mod_set)
-       when is_tuple(tuple) and tuple_size(tuple) >= 7 and elem(tuple, 0) == :source do
-    filter_app_mods(elem(tuple, 6), app_mod_set)
-  end
-
-  defp source_runtime_refs(_, _), do: []
 
   defp filter_app_mods(list, app_mod_set) when is_list(list) do
     list

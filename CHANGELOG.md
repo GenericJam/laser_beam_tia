@@ -5,6 +5,11 @@ All notable changes to `laser_beam_tia` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-15
+
+### Fixed
+- **Eliminated Ash `Change`/`Action` cross-domain compile-cycle over-expansion**: Removed automatic 1-hop runtime-ref folding from `CompilerGraph` (`Resource --compile--> AshChange --runtime--> OtherDomain` only validates the behaviour at compile time and invokes `OtherDomain` at runtime). On a 4,807-module Ash + Phoenix app, this dropped a single-domain PR from `1,785/2,310` (`22.7%` skip, `1,552` expanded modules) down to **`637/2,310` (`72.4%` skip, `12` expanded modules)** and shrank `compile_dependents` to **`482 KB` (73× smaller than `v0.3.2`)**.
+
 ## [0.3.4] - 2026-12-15
 
 ### Fixed
