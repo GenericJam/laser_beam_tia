@@ -6,6 +6,8 @@
 
 **BEAM-native Test Impact Analysis (TIA) for ExUnit** — zero Hex dependencies, pure Elixir 1.18+ / OTP 27+.
 
+▶ **[Watch the 80-second explainer video](https://youtu.be/hBRQpuiBkfM)**
+
 `LaserBeamTia` combines **seven real BEAM signals** captured directly inside the Erlang VM (no ML guessing) with fail-closed AST diffing so your test runs execute only the tests that can actually be affected by a change:
 
 1. **Exact functions & modules executed (`{Module, fun, arity}`)** — OTP 27+ native JIT `:code.set_coverage_mode(:function_counters)` (~4 ms to read 800+ modules, `<1.4%` ExUnit runtime overhead) paired with fail-closed Elixir AST function diffing (`LaserBeamTia.FunctionDiff`). Editing one `def`/`defp` body inside a hub module selects only tests that reached that function, while failing closed to the whole module on headers, macros, structs, `@compile :inline`, `iex>` doctests, lexical reordering, or new functions.
