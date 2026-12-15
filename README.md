@@ -178,14 +178,32 @@ This creates `.github/workflows/laser_beam_tia.yml` with:
 
 ---
 
+## Ecosystem Compatibility & Known Boundaries
+
+Because `LaserBeamTia` instruments the Erlang VM (BEAM) directly rather than relying on framework-specific plugins, it works automatically across the Elixir ecosystem:
+
+| Stack / Feature | Coverage | Notes |
+|---|---|---|
+| **Elixir / OTP (`GenServer`, `Task`, `Broadway`, `Mox`, `Req`, etc.)** | **Automatic** | Tracked via OTP 27+ JIT `{Module, fun, arity}` counters across spawned processes (`:set_on_spawn`) and Mix's `compile.elixir` graph. |
+| **Oban & Oban Pro** | **Automatic** | Workers, workflows, batches, cron config (`config/*.exs`), and `oban_jobs` SQL queries are all normal BEAM functions, config lookups, and Ecto tables. |
+| **Ash & Ash Extensions** (`ash_postgres`, `ash_oban`, `ash_graphql`, `ash_json_api`, `ash_authentication`, etc.) | **Automatic** | Function body edits are MFA-narrow; Ash DSL header edits (`attributes`, `actions`, `relationships`) safely fail closed to the resource and its `compile_dependents`. Tenant migrations (`priv/*/tenant_migrations`) are parsed automatically. |
+| **Phoenix, LiveView, HEEx, Plug, Channels, Absinthe** | **Automatic** | Modules and functions are tracked via JIT counters; `.heex` templates via `@external_resource`. |
+| **Ecto & Postgres (`Postgrex`)** | **Automatic** | Ecto Telemetry + `Postgrex` SQL tracing + migrations + `structure.sql` fallback. Ecto on SQLite/MySQL is also tracked via Ecto Telemetry (raw non-Ecto driver calls are currently hooked for `Postgrex`). |
+| **Umbrella Apps** | **Automatic** | Auto-discovers umbrella `apps/*/compile.elixir`, Ecto repos, migrations, and native paths. |
+| **Frontend Assets (`.js`, `.ts`, `.css`, Tailwind)** | **Config opt-in** | Non-BEAM files aren't executed by the VM. If you run browser tests (Wallaby/Playwright), add `fallback_paths: ["assets/"]` in `config/test.exs`. |
+| **NIFs (`c_src/`, `native/` Rustler/Zigler) & Erlang (`.erl`/`.hrl`)** | **Fail-closed (`ALL`)** | Safe by default — edits to native code or `mix.exs`/`mix.lock` trigger a full test run. |
+| **CI Providers** | **Any CI** | Zero CI lock-in (pure Mix tasks). `mix laser_beam_tia.init --ci github` generates a ready-made GitHub Actions workflow; GitLab, Buildkite, and CircleCI templates are welcome contributions! |
+
+---
+
 ## Limitations & Tradeoffs (Read Before Adopting)
 
 We believe TIA tools should be candid about their exact boundaries:
 
 1. **Fail-closed module boundaries:** `LaserBeamTia.FunctionDiff` narrows edits strictly to `{Module, fun, arity}` when only existing `def`/`defp` bodies (or non-doctest `@doc`/`@spec`/`@impl`) change. Edits to module headers (`use`, `@attr`, `defstruct`, `defmacro`, Ash/Ecto DSL blocks), `@compile :inline`, `iex>` doctests, lexical reordering, or added/removed functions intentionally fail closed to the whole module and its transitive `compile_dependents`.
-2. **Sequential per-file recording:** Because OTP 27+ JIT coverage counters are VM-global, `--per-file` executes test files sequentially inside each shard (paying VM boot & DB seeding once per shard). Run `--per-file` nightly or on `main` across your existing shards, while PRs execute selected files with full `async: true` parallelism.
-3. **Indirect runtime couplings:** Couplings mediated purely through opaque external side effects (remote HTTP services, OS env vars mutated outside `config/*.exs`, or raw `:ets`/`:persistent_term` writes without calling a shared app module) are outside BEAM signal tracing. Keep critical repo-wide invariant tests in `--always-run` and keep a nightly full-suite run on `main`.
-4. **OTP 27+ required:** Uses OTP 27's built-in `:json` module, isolated `:trace` sessions, and native JIT `:code.set_coverage_mode(:function_counters)`.
+2. **Sequential per-file recording:** Because OTP 27+ JIT coverage counters are VM-global, `--per-file` executes test files sequentially inside each shard (paying VM boot & DB seeding once per shard). After the initial index is recorded, merges only re-record impacted tests via incremental patching (`mix laser_beam_tia.merge --patch`), while PRs execute selected files with full `async: true` parallelism.
+3. **Indirect runtime couplings:** Couplings mediated purely through opaque external side effects (remote HTTP services, OS env vars mutated outside `config/*.exs`, or raw `:ets`/`:persistent_term` writes without calling a shared app module) are outside BEAM signal tracing. Keep critical repo-wide invariant tests in `always_run` and keep an optional periodic clean rebuild (weekly or nightly) on your default branch.
+4. **Elixir 1.18+ / OTP 27+ required:** Uses OTP 27's built-in `:json` module, isolated `:trace` sessions, and native JIT `:code.set_coverage_mode(:function_counters)`.
 
 ## License
 
