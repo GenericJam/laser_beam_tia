@@ -71,11 +71,12 @@ defmodule LaserBeamTia.Selector do
 
       true ->
         compile_deps = Map.get(manifest, :compile_dependents, %{})
+        runtime_deps = Map.get(manifest, :runtime_dependents, %{})
 
         select_units(
           units,
           all_units,
-          compile_deps,
+          {compile_deps, runtime_deps},
           classification,
           new_test_files,
           always_run_tests,
@@ -185,7 +186,7 @@ defmodule LaserBeamTia.Selector do
   defp build_selective_result(
          units,
          all_units,
-         compile_deps,
+         {compile_deps, runtime_deps},
          classification,
          new_test_files,
          always_run_tests,
@@ -202,14 +203,21 @@ defmodule LaserBeamTia.Selector do
       |> MapSet.new()
 
     compile_seeds =
-      (classification.modules ++ Enum.filter(fun_mods, &Map.has_key?(compile_deps, &1)))
+      (classification.modules ++
+         Enum.filter(
+           fun_mods,
+           &(Map.has_key?(compile_deps, &1) or Map.has_key?(runtime_deps, &1))
+         ))
       |> Enum.uniq()
 
-    expanded_list = CompilerGraph.expand_compile_dependents(compile_seeds, compile_deps)
+    seed_set = MapSet.new(compile_seeds)
+
+    expanded_list =
+      CompilerGraph.expand_compile_dependents(compile_seeds, compile_deps, runtime_deps)
 
     transitive_mods =
       expanded_list
-      |> Enum.reject(&MapSet.member?(direct_mods, &1))
+      |> Enum.reject(&(MapSet.member?(direct_mods, &1) or MapSet.member?(seed_set, &1)))
       |> MapSet.new()
 
     cfg_set = MapSet.new(classification.config_keys)

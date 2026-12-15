@@ -94,7 +94,8 @@ defmodule LaserBeamTia.PerFile do
           manifest =
             Manifest.new(units,
               git_sha: git_sha,
-              compile_dependents: session.compiler_graph.compile_dependents
+              compile_dependents: session.compiler_graph.compile_dependents,
+              runtime_dependents: Map.get(session.compiler_graph, :runtime_dependents, %{})
             )
 
           %{

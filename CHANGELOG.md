@@ -5,6 +5,13 @@ All notable changes to `laser_beam_tia` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-15
+
+### Fixed
+- **23×–40× smaller manifests on large Ash/Phoenix apps**: Factored compile-connected runtime chains (`Consumer --compile--> Macro --runtime*--> Helper`) out of `compile_dependents` into an optional compact `runtime_dependents` map and replaced quadratic sibling cliques with linear stars. On a 4,807-module Ash + Phoenix repo, `compile_dependents` dropped from **35.4 MB (809k edges) → ~1.1 MB** while expanding the exact same compile-connected closure on demand in `<1 ms`.
+- **`mix laser_beam_tia.record` flag parsing**: Accepted `--partitions` and standard ExUnit flags (`--exclude`, `--include`, `--only`, `--seed`, `--timeout`, `--trace`, `--max-failures`, `--color`) both **before** and **after** `--`.
+- **Sharper function-level selection**: Body-only function edits inside a module that appears as a `compile_dependents` / `runtime_dependents` key no longer promote the edited module itself into `transitive_mods`, preserving exact `{Mod, fun, arity}` precision on the edited module while still expanding its true compile-time consumers.
+
 ## [0.3.2] - 2026-12-15
 
 ### Added

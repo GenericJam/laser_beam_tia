@@ -22,6 +22,7 @@ defmodule LaserBeamTia.CompilerGraph do
 
   @type t :: %{
           compile_dependents: %{String.t() => [String.t()]},
+          runtime_dependents: %{String.t() => [String.t()]},
           compile_env_by_module: %{String.t() => [String.t()]},
           external_resources_by_module: %{String.t() => [String.t()]}
         }
@@ -64,14 +65,44 @@ defmodule LaserBeamTia.CompilerGraph do
   end
 
   @doc """
-  Expands `seed_modules` transitively through `compile_dependents` so editing a macro, struct,
-  protocol, or compile-time constant automatically includes every module compiled against it.
+  Expands `seed_modules` transitively through `compile_dependents` (and optionally
+  compile-connected `runtime_dependents` chains: `Consumer --compile--> Macro --runtime*--> Helper`)
+  so editing a macro, struct, protocol, or compile-time helper automatically includes every module
+  compiled against it without storing a quadratic Cartesian closure in the manifest.
   """
-  @spec expand_compile_dependents([String.t()], %{String.t() => [String.t()]}) :: [String.t()]
-  def expand_compile_dependents(seed_modules, compile_dependents)
-      when is_list(seed_modules) and is_map(compile_dependents) do
+  @spec expand_compile_dependents(
+          [String.t()],
+          %{String.t() => [String.t()]},
+          %{String.t() => [String.t()]}
+        ) :: [String.t()]
+  def expand_compile_dependents(seed_modules, compile_dependents, runtime_dependents \\ %{})
+      when is_list(seed_modules) and is_map(compile_dependents) and is_map(runtime_dependents) do
     seed_set = MapSet.new(seed_modules)
-    bfs(seed_modules, compile_dependents, seed_set) |> Enum.sort()
+
+    if map_size(runtime_dependents) == 0 do
+      bfs(seed_modules, compile_dependents, seed_set) |> Enum.sort()
+    else
+      expand_fixed_point(seed_set, compile_dependents, runtime_dependents) |> Enum.sort()
+    end
+  end
+
+  defp expand_fixed_point(visited, compile_deps, runtime_deps) do
+    direct_compile = bfs(MapSet.to_list(visited), compile_deps, visited)
+    runtime_reached = bfs(MapSet.to_list(direct_compile), runtime_deps, direct_compile)
+
+    connected_consumers =
+      Enum.reduce(runtime_reached, direct_compile, fn mod, acc ->
+        case Map.get(compile_deps, mod) do
+          nil -> acc
+          consumers -> Enum.reduce(consumers, acc, &MapSet.put(&2, &1))
+        end
+      end)
+
+    if MapSet.size(connected_consumers) > MapSet.size(visited) do
+      expand_fixed_point(connected_consumers, compile_deps, runtime_deps)
+    else
+      connected_consumers
+    end
   end
 
   @doc "Merges multiple compiler graphs into one normalized graph."
@@ -80,6 +111,8 @@ defmodule LaserBeamTia.CompilerGraph do
     Enum.reduce(graphs, empty_graph(), fn g, acc ->
       %{
         compile_dependents: merge_list_maps(acc.compile_dependents, g.compile_dependents),
+        runtime_dependents:
+          merge_list_maps(acc.runtime_dependents, Map.get(g, :runtime_dependents, %{})),
         compile_env_by_module:
           merge_list_maps(acc.compile_env_by_module, g.compile_env_by_module),
         external_resources_by_module:
@@ -152,10 +185,6 @@ defmodule LaserBeamTia.CompilerGraph do
   end
 
   defp extract_from_sources(sources, cwd, app_mod_set) do
-    # First collect per-module runtime references so compile-connected chains
-    # (`Consumer --compile--> Macro --runtime--> Helper`) propagate into `compile_dependents`.
-    runtime_by_mod = collect_runtime_refs(sources, app_mod_set)
-
     Enum.reduce(sources, empty_graph(), fn {_src_path, tuple}, acc ->
       defined = source_defined_modules(tuple)
 
@@ -165,13 +194,14 @@ defmodule LaserBeamTia.CompilerGraph do
         defined_names = Enum.map(defined, &Identifiers.module_name/1)
         compile_refs = source_compile_refs(tuple, app_mod_set)
         export_refs = source_export_refs(tuple, app_mod_set)
-        compile_connected = expand_runtime_from_compile_refs(compile_refs, runtime_by_mod)
-        all_refs = Enum.uniq(compile_refs ++ export_refs ++ compile_connected)
+        runtime_refs = source_runtime_refs(tuple, app_mod_set)
+        direct_compile_refs = Enum.uniq(compile_refs ++ export_refs)
         compile_env_keys = source_compile_env_keys(tuple)
         external_paths = source_external_paths(tuple, cwd)
 
         acc
-        |> add_dependents(all_refs, defined_names)
+        |> add_dependents(:compile_dependents, direct_compile_refs, defined_names)
+        |> add_dependents(:runtime_dependents, runtime_refs, defined_names)
         |> add_sibling_edges(defined_names)
         |> add_per_module(:compile_env_by_module, defined_names, compile_env_keys)
         |> add_per_module(:external_resources_by_module, defined_names, external_paths)
@@ -179,41 +209,27 @@ defmodule LaserBeamTia.CompilerGraph do
     end)
   end
 
-  defp collect_runtime_refs(sources, app_mod_set) do
-    Enum.reduce(sources, %{}, fn {_src_path, tuple}, acc ->
-      defined = source_defined_modules(tuple)
-      rrefs = source_runtime_refs(tuple, app_mod_set)
-
-      Enum.reduce(defined, acc, fn mod, inner ->
-        Map.update(inner, mod, rrefs, &Enum.uniq(&1 ++ rrefs))
-      end)
-    end)
-  end
-
-  defp expand_runtime_from_compile_refs([], _runtime_by_mod), do: []
-
-  defp expand_runtime_from_compile_refs(compile_refs, runtime_by_mod) do
-    bfs(compile_refs, runtime_by_mod, MapSet.new(compile_refs))
-    |> MapSet.to_list()
-  end
-
-  # Links modules co-defined in the same `.ex` file (e.g. `MyApp.User` and `@derive`-generated
-  # `Jason.Encoder.MyApp.User`) so edits to the defining file reach all sibling modules.
+  # Links modules co-defined in the same `.ex` file (e.g. `MyApp.User` and `@derive` / Ash
+  # submodules) using a linear star (`hub <-> each sibling`) so BFS reaches every sibling in <=2
+  # hops without generating O(k^2) edges per resource file.
   defp add_sibling_edges(acc, [_single]), do: acc
 
-  defp add_sibling_edges(acc, defined_names) do
+  defp add_sibling_edges(acc, [hub | rest]) do
     updated =
-      Enum.reduce(defined_names, acc.compile_dependents, fn mod_name, map ->
-        siblings = Enum.reject(defined_names, &(&1 == mod_name))
-        Map.update(map, mod_name, siblings, &Identifiers.sort_uniq(&1 ++ siblings))
+      acc.compile_dependents
+      |> Map.update(hub, rest, &Identifiers.sort_uniq(&1 ++ rest))
+      |> then(fn map ->
+        Enum.reduce(rest, map, fn sibling, inner ->
+          Map.update(inner, sibling, [hub], &Identifiers.sort_uniq([hub | &1]))
+        end)
       end)
 
     %{acc | compile_dependents: updated}
   end
 
-  defp add_dependents(acc, refs, defined_names) do
+  defp add_dependents(acc, field, refs, defined_names) do
     updated =
-      Enum.reduce(refs, acc.compile_dependents, fn ref_mod, map ->
+      Enum.reduce(refs, Map.fetch!(acc, field), fn ref_mod, map ->
         ref_name = Identifiers.module_name(ref_mod)
         others = Enum.reject(defined_names, &(&1 == ref_name))
 
@@ -224,7 +240,7 @@ defmodule LaserBeamTia.CompilerGraph do
         end
       end)
 
-    %{acc | compile_dependents: updated}
+    Map.put(acc, field, updated)
   end
 
   defp add_per_module(acc, _field, _mods, []), do: acc
@@ -361,6 +377,7 @@ defmodule LaserBeamTia.CompilerGraph do
   defp empty_graph do
     %{
       compile_dependents: %{},
+      runtime_dependents: %{},
       compile_env_by_module: %{},
       external_resources_by_module: %{}
     }

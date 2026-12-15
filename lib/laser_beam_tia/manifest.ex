@@ -36,6 +36,7 @@ defmodule LaserBeamTia.Manifest do
           recorded_at: String.t(),
           git_sha: String.t() | nil,
           compile_dependents: %{String.t() => [String.t()]},
+          runtime_dependents: %{String.t() => [String.t()]},
           units: %{String.t() => unit_entry()}
         }
 
@@ -47,11 +48,17 @@ defmodule LaserBeamTia.Manifest do
       |> Keyword.get(:compile_dependents, %{})
       |> normalize_dependents()
 
+    runtime_dependents =
+      opts
+      |> Keyword.get(:runtime_dependents, %{})
+      |> normalize_dependents()
+
     %{
       version: @schema_version,
       recorded_at: Keyword.get(opts, :recorded_at) || DateTime.utc_now() |> DateTime.to_iso8601(),
       git_sha: Keyword.get(opts, :git_sha),
       compile_dependents: compile_dependents,
+      runtime_dependents: runtime_dependents,
       units: Map.new(units, fn {name, entry} -> {to_string(name), normalize_entry(entry)} end)
     }
   end
@@ -92,13 +99,21 @@ defmodule LaserBeamTia.Manifest do
         end)
       end)
 
-    compile_dependents =
-      Enum.reduce(manifests, %{}, fn manifest, acc ->
-        deps = Map.get(manifest, :compile_dependents, %{})
-        Map.merge(acc, deps, fn _k, a, b -> Identifiers.sort_uniq(a ++ b) end)
-      end)
+    compile_dependents = merge_dependent_maps(manifests, :compile_dependents)
+    runtime_dependents = merge_dependent_maps(manifests, :runtime_dependents)
 
-    new(units, git_sha: git_sha, compile_dependents: compile_dependents)
+    new(units,
+      git_sha: git_sha,
+      compile_dependents: compile_dependents,
+      runtime_dependents: runtime_dependents
+    )
+  end
+
+  defp merge_dependent_maps(manifests, key) do
+    Enum.reduce(manifests, %{}, fn manifest, acc ->
+      deps = Map.get(manifest, key, %{})
+      Map.merge(acc, deps, fn _k, a, b -> Identifiers.sort_uniq(a ++ b) end)
+    end)
   end
 
   @doc """
@@ -124,16 +139,19 @@ defmodule LaserBeamTia.Manifest do
       |> Map.merge(Map.get(delta, :units, %{}))
       |> maybe_prune_units(prune_cwd)
 
-    delta_deps = Map.get(delta, :compile_dependents, %{})
+    compile_dependents = prefer_non_empty_map(delta, base, :compile_dependents)
+    runtime_dependents = prefer_non_empty_map(delta, base, :runtime_dependents)
 
-    compile_dependents =
-      if map_size(delta_deps) > 0 do
-        delta_deps
-      else
-        Map.get(base, :compile_dependents, %{})
-      end
+    new(merged_units,
+      git_sha: git_sha,
+      compile_dependents: compile_dependents,
+      runtime_dependents: runtime_dependents
+    )
+  end
 
-    new(merged_units, git_sha: git_sha, compile_dependents: compile_dependents)
+  defp prefer_non_empty_map(delta, base, key) do
+    delta_map = Map.get(delta, key, %{})
+    if map_size(delta_map) > 0, do: delta_map, else: Map.get(base, key, %{})
   end
 
   defp maybe_prune_units(units, nil), do: units
@@ -215,7 +233,7 @@ defmodule LaserBeamTia.Manifest do
   end
 
   defp to_wire(manifest) do
-    %{
+    base = %{
       "version" => manifest.version,
       "recorded_at" => manifest.recorded_at,
       "git_sha" => nil_to_null(manifest.git_sha),
@@ -234,12 +252,19 @@ defmodule LaserBeamTia.Manifest do
            }}
         end)
     }
+
+    runtime_deps = Map.get(manifest, :runtime_dependents, %{})
+
+    if map_size(runtime_deps) > 0,
+      do: Map.put(base, "runtime_dependents", runtime_deps),
+      else: base
   end
 
   defp parse_wire(%{"version" => version, "units" => units} = data)
        when version in @supported_versions and is_map(units) do
     with {:ok, parsed_units} <- validate_units(units),
          {:ok, parsed_deps} <- validate_dependents(Map.get(data, "compile_dependents", %{})),
+         {:ok, parsed_rdeps} <- validate_dependents(Map.get(data, "runtime_dependents", %{})),
          {:ok, recorded_at} <- validate_optional_string(Map.get(data, "recorded_at", "")),
          {:ok, git_sha} <- validate_optional_string(Map.get(data, "git_sha")) do
       {:ok,
@@ -248,6 +273,7 @@ defmodule LaserBeamTia.Manifest do
          recorded_at: recorded_at || "",
          git_sha: git_sha,
          compile_dependents: parsed_deps,
+         runtime_dependents: parsed_rdeps,
          units: parsed_units
        }}
     end

@@ -25,30 +25,44 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
 
   @preferred_cli_env :test
 
+  @tia_switches [
+    unit: :string,
+    out: :string,
+    failed_out: :string,
+    files_from: :string,
+    per_file: :boolean,
+    apps: :keep,
+    ecto_event: :keep,
+    git_sha: :string,
+    no_deps_check: :boolean,
+    no_compile: :boolean
+  ]
+
+  @ex_unit_switches [
+    exclude: :keep,
+    include: :keep,
+    only: :keep,
+    seed: :integer,
+    trace: :boolean,
+    max_failures: :integer,
+    timeout: :integer,
+    color: :boolean,
+    partitions: :integer
+  ]
+
   @impl Mix.Task
   def run(args) do
     {tia_args, test_args} = CLI.split_on_double_dash(args)
 
-    {opts, extra_args} =
-      CLI.parse_strict!(tia_args,
-        unit: :string,
-        out: :string,
-        failed_out: :string,
-        files_from: :string,
-        per_file: :boolean,
-        apps: :keep,
-        ecto_event: :keep,
-        git_sha: :string,
-        no_deps_check: :boolean,
-        no_compile: :boolean
-      )
+    {opts, extra_args} = CLI.parse_strict!(tia_args, @tia_switches ++ @ex_unit_switches)
 
     out = Keyword.get(opts, :out) || Mix.raise("--out is required")
     per_file? = Keyword.get(opts, :per_file, false)
     apps = parse_apps(opts)
     git_sha = Keyword.get(opts, :git_sha) || Git.head_sha()
     file_list = read_files_from(Keyword.get(opts, :files_from))
-    forwarded = extra_args ++ test_args ++ file_list
+    forwarded_ex_unit = reserialize_ex_unit_opts(opts)
+    forwarded = forwarded_ex_unit ++ extra_args ++ test_args ++ file_list
 
     Recorder.enable_coverage_mode()
     start_app(opts)
@@ -84,7 +98,8 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
       manifest =
         Manifest.new(%{unit => record},
           git_sha: git_sha,
-          compile_dependents: session.compiler_graph.compile_dependents
+          compile_dependents: session.compiler_graph.compile_dependents,
+          runtime_dependents: Map.get(session.compiler_graph, :runtime_dependents, %{})
         )
 
       Manifest.write!(manifest, out)
@@ -159,18 +174,7 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
   end
 
   defp parse_ex_unit_forwarded_args(args) do
-    {parsed, rest} =
-      CLI.parse_strict!(args,
-        exclude: :keep,
-        include: :keep,
-        only: :keep,
-        seed: :integer,
-        trace: :boolean,
-        max_failures: :integer,
-        timeout: :integer,
-        color: :boolean,
-        partitions: :integer
-      )
+    {parsed, rest} = CLI.parse_strict!(args, @ex_unit_switches)
 
     ex_opts =
       []
@@ -252,6 +256,24 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
       spec |> String.split(",", trim: true) |> Enum.map(&String.to_atom/1)
     end)
   end
+
+  defp reserialize_ex_unit_opts(opts) do
+    ex_keys = Keyword.keys(@ex_unit_switches)
+
+    Enum.flat_map(opts, fn {key, value} ->
+      if key in ex_keys do
+        serialize_flag(key, value)
+      else
+        []
+      end
+    end)
+  end
+
+  defp serialize_flag(key, true), do: ["--#{flag_name(key)}"]
+  defp serialize_flag(key, false), do: ["--no-#{flag_name(key)}"]
+  defp serialize_flag(key, value), do: ["--#{flag_name(key)}", to_string(value)]
+
+  defp flag_name(key), do: key |> Atom.to_string() |> String.replace("_", "-")
 
   defp read_files_from(nil), do: []
   defp read_files_from(""), do: []

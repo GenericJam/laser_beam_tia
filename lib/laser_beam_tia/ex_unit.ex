@@ -85,7 +85,8 @@ defmodule LaserBeamTia.ExUnit do
     manifest =
       Manifest.new(%{unit => record},
         git_sha: git_sha,
-        compile_dependents: session.compiler_graph.compile_dependents
+        compile_dependents: session.compiler_graph.compile_dependents,
+        runtime_dependents: Map.get(session.compiler_graph, :runtime_dependents, %{})
       )
 
     Manifest.write!(manifest, out)

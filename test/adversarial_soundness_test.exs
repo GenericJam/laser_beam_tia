@@ -471,6 +471,100 @@ defmodule LaserBeamTia.AdversarialSoundnessTest do
     end
   end
 
+  test "mix laser_beam_tia.record accepts --partitions and ExUnit flags before --" do
+    dir = make_tmp_dir("record_partitions")
+    out_path = Path.join(dir, "manifest.json")
+    prev = System.get_env("MIX_TEST_PARTITION")
+    System.delete_env("MIX_TEST_PARTITION")
+
+    on_exit(fn ->
+      if prev,
+        do: System.put_env("MIX_TEST_PARTITION", prev),
+        else: System.delete_env("MIX_TEST_PARTITION")
+    end)
+
+    assert_raise Mix.Error, ~r/--partitions 8 requires MIX_TEST_PARTITION/, fn ->
+      Mix.Tasks.LaserBeamTia.Record.run([
+        "--per-file",
+        "--partitions",
+        "8",
+        "--no-compile",
+        "--no-deps-check",
+        "--out",
+        out_path,
+        "--",
+        "test/"
+      ])
+    end
+  end
+
+  test "factored compile_dependents + runtime_dependents expands compile-connected chains without promoting function edits" do
+    compile_deps = %{
+      "MyApp.Macro" => ["MyApp.Consumer"],
+      "MyApp.Consumer" => ["MyApp.Downstream"]
+    }
+
+    runtime_deps = %{"MyApp.Helper" => ["MyApp.Mid"], "MyApp.Mid" => ["MyApp.Macro"]}
+
+    expanded =
+      LaserBeamTia.CompilerGraph.expand_compile_dependents(
+        ["MyApp.Helper"],
+        compile_deps,
+        runtime_deps
+      )
+
+    # Reaches Consumer + Downstream via compile-connected chain, WITHOUT adding Mid or Macro
+    assert expanded == ["MyApp.Consumer", "MyApp.Downstream", "MyApp.Helper"]
+
+    manifest =
+      Manifest.new(
+        %{
+          "test/helper_other_fun_test.exs" => %{
+            modules: ["MyApp.Helper"],
+            functions: ["MyApp.Helper.untouched/0"],
+            config_keys: [],
+            db_tables: [],
+            files_read: [],
+            test_files: ["test/helper_other_fun_test.exs"]
+          },
+          "test/helper_target_fun_test.exs" => %{
+            modules: ["MyApp.Helper"],
+            functions: ["MyApp.Helper.target/1"],
+            config_keys: [],
+            db_tables: [],
+            files_read: [],
+            test_files: ["test/helper_target_fun_test.exs"]
+          },
+          "test/consumer_test.exs" => %{
+            modules: ["MyApp.Consumer"],
+            functions: ["MyApp.Consumer.go/0"],
+            config_keys: [],
+            db_tables: [],
+            files_read: [],
+            test_files: ["test/consumer_test.exs"]
+          }
+        },
+        compile_dependents: compile_deps,
+        runtime_dependents: runtime_deps
+      )
+
+    classification = %{
+      modules: [],
+      functions: ["MyApp.Helper.target/1"],
+      config_keys: [],
+      db_tables: [],
+      files: [],
+      test_files: [],
+      changed_files: ["lib/my_app/helper.ex"],
+      full_fallback_reason: nil
+    }
+
+    sel = LaserBeamTia.Selector.select(manifest, classification)
+    # Function-only edit in Helper selects helper_target_fun_test + consumer_test,
+    # NOT helper_other_fun_test!
+    assert sel.selected_units == ["test/consumer_test.exs", "test/helper_target_fun_test.exs"]
+  end
+
   defp make_tmp_dir(tag) do
     dir =
       Path.join(System.tmp_dir!(), "laser_beam_tia_#{tag}_#{System.unique_integer([:positive])}")
