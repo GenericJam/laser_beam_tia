@@ -12,45 +12,45 @@ defmodule Mix.Tasks.LaserBeamTia.Select do
       mix laser_beam_tia.select --manifest tia-manifest.json --base origin/main --format json
       mix laser_beam_tia.select --manifest tia-manifest.json --base origin/main --format files
 
-      # Monorepo subdirectory + local pre-push mode with always-run ratchet tests:
-      mix laser_beam_tia.select --manifest tia-manifest.json --cwd /repo --subdir apps/engine \\
-        --base origin/main --working-tree --always-run test/tenancy_net_test.exs --format files
+      # Monorepo subdirectory + local pre-push mode with always-run invariant tests:
+      mix laser_beam_tia.select --manifest tia-manifest.json --cwd /repo --subdir apps/my_app \\
+        --base origin/main --working-tree --always-run test/architecture_test.exs --format files
   """
 
   use Mix.Task
 
-  alias LaserBeamTia.{DiffClassifier, Manifest, Selector}
+  alias LaserBeamTia.{CLI, DiffClassifier, Git, Identifiers, Manifest, Selector}
+
+  @preferred_cli_env :test
 
   @impl Mix.Task
   def run(args) do
-    {opts, _rest, _invalid} =
-      OptionParser.parse(args,
-        strict: [
-          manifest: :string,
-          base: :string,
-          head: :string,
-          cwd: :string,
-          subdir: :string,
-          working_tree: :boolean,
-          format: :string,
-          failed_units: :string,
-          fallback_token: :string,
-          fallback_paths: :keep,
-          always_run: :keep
-        ]
+    {opts, _rest} =
+      CLI.parse_strict!(args,
+        manifest: :string,
+        base: :string,
+        head: :string,
+        cwd: :string,
+        subdir: :string,
+        working_tree: :boolean,
+        format: :string,
+        failed_units: :string,
+        fallback_token: :string,
+        fallback_paths: :keep,
+        always_run: :keep
       )
 
     manifest_path = Keyword.get(opts, :manifest) || Mix.raise("--manifest is required")
     base = Keyword.get(opts, :base, "origin/main")
     working_tree? = Keyword.get(opts, :working_tree, false)
     head = if working_tree?, do: nil, else: Keyword.get(opts, :head, "HEAD")
-    cwd = Keyword.get(opts, :cwd, File.cwd!())
+    cwd = opts |> Keyword.get(:cwd, File.cwd!()) |> Identifiers.canonical_path()
     subdir = Keyword.get(opts, :subdir)
     format = Keyword.get(opts, :format, "markdown")
     fallback_token = Keyword.get(opts, :fallback_token, "ALL")
 
-    fallback_paths = split_csv_values(opts, :fallback_paths)
-    always_run_tests = split_csv_values(opts, :always_run)
+    fallback_paths = CLI.split_csv(opts, :fallback_paths)
+    always_run_tests = CLI.split_csv(opts, :always_run)
 
     failed_units =
       opts
@@ -61,27 +61,22 @@ defmodule Mix.Tasks.LaserBeamTia.Select do
     manifest = read_manifest!(manifest_path)
 
     classification =
-      case collect_changed_files(cwd, base, head, working_tree?) do
+      case Git.changed_files(cwd, base, head, working_tree?) do
         {:ok, changed_files} ->
+          # In three-dot `base...head` mode, read before-blobs from `merge-base(base, head)`
+          # so edits merged onto `base` after branching do not pollute the PR diff.
+          diff_base = if working_tree?, do: base, else: Git.merge_base(cwd, base, head)
+
           DiffClassifier.classify(changed_files,
             cwd: cwd,
-            base_ref: base,
+            base_ref: diff_base,
             head_ref: head,
             subdir: subdir,
             fallback_paths: fallback_paths
           )
 
         {:fallback, reason} ->
-          %{
-            full_fallback_reason: reason,
-            modules: [],
-            functions: [],
-            config_keys: [],
-            db_tables: [],
-            files: [],
-            test_files: [],
-            changed_files: []
-          }
+          CLI.fallback_classification(reason)
       end
 
     selection =
@@ -116,52 +111,4 @@ defmodule Mix.Tasks.LaserBeamTia.Select do
 
   defp format_output(other, _selection, _failed_units, _fallback_token),
     do: Mix.raise("unknown --format #{other}; expected markdown, json, or files")
-
-  defp collect_changed_files(cwd, base, _head, true) do
-    with {diff_out, 0} <-
-           System.cmd("git", ["diff", "--name-only", "--no-renames", "-z", base],
-             cd: cwd,
-             stderr_to_stdout: true
-           ),
-         {untracked_out, 0} <-
-           System.cmd("git", ["ls-files", "--others", "--exclude-standard", "-z"],
-             cd: cwd,
-             stderr_to_stdout: true
-           ) do
-      files =
-        (split_nul(diff_out) ++ split_nul(untracked_out))
-        |> Enum.uniq()
-        |> Enum.sort()
-
-      {:ok, files}
-    else
-      {_out, code} ->
-        {:fallback,
-         "git diff failed against #{base} (exit #{code}; shallow clone or missing ref?)"}
-    end
-  end
-
-  defp collect_changed_files(cwd, base, head, false) do
-    case System.cmd("git", ["diff", "--name-only", "--no-renames", "-z", "#{base}...#{head}"],
-           cd: cwd,
-           stderr_to_stdout: true
-         ) do
-      {diff_out, 0} ->
-        {:ok, diff_out |> split_nul() |> Enum.uniq() |> Enum.sort()}
-
-      {_out, code} ->
-        {:fallback,
-         "git diff #{base}...#{head} failed (exit #{code}; shallow clone with fetch-depth: 1?)"}
-    end
-  end
-
-  defp split_nul(raw), do: String.split(raw, <<0>>, trim: true)
-
-  defp split_csv_values(opts, key) do
-    opts
-    |> Keyword.get_values(key)
-    |> Enum.flat_map(&String.split(&1, ",", trim: true))
-    |> Enum.map(&String.trim/1)
-    |> Enum.reject(&(&1 == ""))
-  end
 end

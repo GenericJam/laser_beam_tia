@@ -11,12 +11,13 @@ defmodule Mix.Tasks.LaserBeamTia.Merge do
 
   use Mix.Task
 
-  alias LaserBeamTia.Manifest
+  alias LaserBeamTia.{CLI, Identifiers, Manifest}
+
+  @preferred_cli_env :test
 
   @impl Mix.Task
   def run(args) do
-    {opts, paths, _invalid} =
-      OptionParser.parse(args, strict: [out: :string, git_sha: :string])
+    {opts, paths} = CLI.parse_strict!(args, out: :string, git_sha: :string)
 
     out = Keyword.get(opts, :out) || Mix.raise("--out is required")
 
@@ -28,8 +29,7 @@ defmodule Mix.Tasks.LaserBeamTia.Merge do
           matches -> matches
         end
       end)
-      |> Enum.uniq()
-      |> Enum.sort()
+      |> Identifiers.sort_uniq()
 
     if expanded == [] do
       Mix.raise("at least one manifest input path is required")

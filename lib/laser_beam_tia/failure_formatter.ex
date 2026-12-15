@@ -1,29 +1,40 @@
 defmodule LaserBeamTia.FailureFormatter do
   @moduledoc """
-  Lightweight ExUnit formatter that records repo-relative paths of any failing `*_test.exs` files
-  (both test failures and `setup_all` module failures) into `LASER_BEAM_TIA_FAILED_OUT`.
-
-  Used during CI shadow mode so normal parallel `async: true` PR test runs report exact failing
-  test file paths for per-file `CAUGHT` vs `MISSED` accuracy verification.
+  Lightweight ExUnit formatter that records repo-relative paths of any failing or invalid
+  `*_test.exs` files into `LASER_BEAM_TIA_FAILED_OUT` (or `:out` option) for shadow-mode
+  `CAUGHT` vs `MISSED` verification.
   """
 
   use GenServer
 
+  alias LaserBeamTia.Identifiers
+
   @impl GenServer
-  def init(_opts) do
-    {:ok,
-     %{cwd: File.cwd!(), out: System.get_env("LASER_BEAM_TIA_FAILED_OUT"), failed: MapSet.new()}}
+  def init(opts) do
+    out =
+      (is_list(opts) && Keyword.get(opts, :out)) ||
+        System.get_env("LASER_BEAM_TIA_FAILED_OUT")
+
+    {:ok, %{cwd: Identifiers.canonical_path(File.cwd!()), out: out, failed: MapSet.new()}}
   end
 
   @impl GenServer
-  def handle_cast({:test_finished, %ExUnit.Test{state: {:failed, _}, tags: %{file: file}}}, state)
+  def handle_cast({:test_finished, %ExUnit.Test{state: state, tags: %{file: file}}}, state_acc)
       when is_binary(file) do
-    {:noreply, record_file(state, file)}
+    if failed_state?(state) do
+      {:noreply, record_file(state_acc, file)}
+    else
+      {:noreply, state_acc}
+    end
   end
 
-  def handle_cast({:module_finished, %ExUnit.TestModule{state: {:failed, _}, file: file}}, state)
+  def handle_cast({:module_finished, %ExUnit.TestModule{state: state, file: file}}, state_acc)
       when is_binary(file) do
-    {:noreply, record_file(state, file)}
+    if failed_state?(state) do
+      {:noreply, record_file(state_acc, file)}
+    else
+      {:noreply, state_acc}
+    end
   end
 
   def handle_cast({:suite_finished, _times_us}, state) do
@@ -35,8 +46,12 @@ defmodule LaserBeamTia.FailureFormatter do
     {:noreply, state}
   end
 
+  defp failed_state?({:failed, _}), do: true
+  defp failed_state?({:invalid, _}), do: true
+  defp failed_state?(_), do: false
+
   defp record_file(state, file) do
-    rel = file |> Path.expand(state.cwd) |> Path.relative_to(state.cwd)
+    rel = Identifiers.normalize_path(file, state.cwd)
     %{state | failed: MapSet.put(state.failed, rel)}
   end
 

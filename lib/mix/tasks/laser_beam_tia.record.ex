@@ -20,38 +20,34 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
 
   use Mix.Task
 
-  alias LaserBeamTia.{Manifest, PerFile, Recorder}
+  alias LaserBeamTia.{CLI, Git, Identifiers, Manifest, PerFile, Recorder}
   alias Mix.Tasks.Test, as: MixTest
 
   @preferred_cli_env :test
 
   @impl Mix.Task
   def run(args) do
-    {tia_args, test_args} = split_on_double_dash(args)
+    {tia_args, test_args} = CLI.split_on_double_dash(args)
 
-    {opts, extra_args, _invalid} =
-      OptionParser.parse(tia_args,
-        strict: [
-          unit: :string,
-          out: :string,
-          failed_out: :string,
-          per_file: :boolean,
-          apps: :keep,
-          ecto_event: :keep,
-          git_sha: :string,
-          no_deps_check: :boolean,
-          no_compile: :boolean
-        ]
+    {opts, extra_args} =
+      CLI.parse_strict!(tia_args,
+        unit: :string,
+        out: :string,
+        failed_out: :string,
+        per_file: :boolean,
+        apps: :keep,
+        ecto_event: :keep,
+        git_sha: :string,
+        no_deps_check: :boolean,
+        no_compile: :boolean
       )
 
     out = Keyword.get(opts, :out) || Mix.raise("--out is required")
     per_file? = Keyword.get(opts, :per_file, false)
     apps = parse_apps(opts)
-    git_sha = Keyword.get(opts, :git_sha) || current_git_sha()
+    git_sha = Keyword.get(opts, :git_sha) || Git.head_sha()
     forwarded = extra_args ++ test_args
 
-    # Enable OTP 27+ native JIT counters BEFORE app.start so every app module loads with native
-    # counters attached from birth (avoiding reloads on already-running GenServers/Supervisors).
     Recorder.enable_coverage_mode()
     start_app(opts)
 
@@ -79,9 +75,7 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
       record = Recorder.stop(session)
 
       merged_test_files =
-        (record.test_files ++ discover_loaded_test_files(session.cwd))
-        |> Enum.uniq()
-        |> Enum.sort()
+        Identifiers.sort_uniq(record.test_files ++ CLI.discover_loaded_test_files(session.cwd))
 
       record = %{record | test_files: merged_test_files}
 
@@ -95,40 +89,19 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
 
       Mix.shell().info(
         "[laser_beam_tia] recorded unit=#{unit} backend=#{session.backend} " <>
-          "modules=#{length(record.modules)} config_keys=#{length(record.config_keys)} " <>
-          "db_tables=#{length(record.db_tables)} files=#{length(record.files_read)} " <>
-          "test_files=#{length(record.test_files)} -> #{out}"
+          "modules=#{length(record.modules)} functions=#{length(record.functions)} " <>
+          "config_keys=#{length(record.config_keys)} db_tables=#{length(record.db_tables)} " <>
+          "files=#{length(record.files_read)} test_files=#{length(record.test_files)} -> #{out}"
       )
     end)
 
     MixTest.run(["--no-deps-check", "--no-compile" | forwarded])
   end
 
-  defp discover_loaded_test_files(cwd) do
-    for {mod, _} <- :code.all_loaded(),
-        function_exported?(mod, :__ex_unit__, 0),
-        src = safe_compile_source(mod),
-        is_binary(src),
-        rel = src |> Path.expand(cwd) |> Path.relative_to(cwd),
-        String.ends_with?(rel, "_test.exs") do
-      rel
-    end
-  end
-
-  defp safe_compile_source(mod) do
-    case mod.__info__(:compile)[:source] do
-      src when is_list(src) -> List.to_string(src)
-      src when is_binary(src) -> src
-      _ -> nil
-    end
-  rescue
-    _ -> nil
-  end
-
   defp run_per_file(out, failed_out, apps, ecto_events, git_sha, forwarded) do
     {ex_unit_opts, partitions, path_args} = parse_ex_unit_forwarded_args(forwarded)
-    cwd = File.cwd!()
-    default_paths = Mix.Project.config()[:test_paths] || ["test"]
+    cwd = Identifiers.canonical_path(File.cwd!())
+    default_paths = CLI.default_test_paths()
     pattern = Mix.Project.config()[:test_pattern] || "*_test.exs"
 
     target_paths = if path_args == [], do: default_paths, else: path_args
@@ -152,11 +125,7 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
       )
 
     Manifest.write!(result.manifest, out)
-
-    if is_binary(failed_out) and failed_out != "" do
-      failed_out |> Path.dirname() |> File.mkdir_p!()
-      File.write!(failed_out, Enum.join(result.failed_files, "\n") <> "\n")
-    end
+    write_failed_out(failed_out, result.failed_files)
 
     Mix.shell().info(
       "[laser_beam_tia] recorded per_file files=#{map_size(result.manifest.units)} " <>
@@ -170,6 +139,14 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
     end
   end
 
+  defp write_failed_out(out, failed_files) when is_binary(out) and out != "" do
+    out |> Path.dirname() |> File.mkdir_p!()
+    content = if failed_files == [], do: "", else: Enum.join(failed_files, "\n") <> "\n"
+    File.write!(out, content)
+  end
+
+  defp write_failed_out(_out, _failed_files), do: :ok
+
   defp start_app(opts) do
     app_start_args =
       []
@@ -180,19 +157,17 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
   end
 
   defp parse_ex_unit_forwarded_args(args) do
-    {parsed, rest, _invalid} =
-      OptionParser.parse(args,
-        strict: [
-          exclude: :keep,
-          include: :keep,
-          only: :keep,
-          seed: :integer,
-          trace: :boolean,
-          max_failures: :integer,
-          timeout: :integer,
-          color: :boolean,
-          partitions: :integer
-        ]
+    {parsed, rest} =
+      CLI.parse_strict!(args,
+        exclude: :keep,
+        include: :keep,
+        only: :keep,
+        seed: :integer,
+        trace: :boolean,
+        max_failures: :integer,
+        timeout: :integer,
+        color: :boolean,
+        partitions: :integer
       )
 
     ex_opts =
@@ -234,15 +209,15 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
   defp maybe_put_tags(opts, _key, []), do: opts
 
   defp maybe_put_tags(opts, key, values) do
-    parsed = Enum.map(values, &parse_tag/1)
-    Keyword.put(opts, key, parsed)
+    Keyword.put(opts, key, Enum.map(values, &parse_tag/1))
   end
 
   defp maybe_put_only(opts, []), do: opts
 
   defp maybe_put_only(opts, values) do
-    parsed = Enum.map(values, &parse_tag/1)
-    opts |> Keyword.put(:exclude, [:test]) |> Keyword.put(:include, parsed)
+    opts
+    |> Keyword.put(:exclude, [:test])
+    |> Keyword.put(:include, Enum.map(values, &parse_tag/1))
   end
 
   defp parse_tag(raw) do
@@ -262,14 +237,9 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
   defp maybe_flag(args, false, _flag), do: args
 
   defp parse_apps(opts) do
-    case Keyword.get_values(opts, :apps) do
-      [] ->
-        [Mix.Project.config()[:app]]
-
-      raw ->
-        raw
-        |> Enum.flat_map(&String.split(&1, ",", trim: true))
-        |> Enum.map(&String.to_atom/1)
+    case CLI.split_csv(opts, :apps) do
+      [] -> CLI.default_apps()
+      list -> Enum.map(list, &String.to_atom/1)
     end
   end
 
@@ -279,19 +249,5 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
     |> Enum.map(fn spec ->
       spec |> String.split(",", trim: true) |> Enum.map(&String.to_atom/1)
     end)
-  end
-
-  defp split_on_double_dash(args) do
-    case Enum.split_while(args, &(&1 != "--")) do
-      {left, ["--" | right]} -> {left, right}
-      {left, []} -> {left, []}
-    end
-  end
-
-  defp current_git_sha do
-    case System.cmd("git", ["rev-parse", "HEAD"], stderr_to_stdout: true) do
-      {sha, 0} -> String.trim(sha)
-      _ -> nil
-    end
   end
 end

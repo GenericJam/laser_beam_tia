@@ -169,10 +169,9 @@ defmodule LaserBeamTiaTest do
 
       try do
         send(
-          session.collector,
-          {:trace, self(), :call,
-           {Postgrex, :query!,
-            [:conn, "SELECT id FROM public.doc_documents JOIN doc_pages ON true", []]}}
+          session.tracer.collector,
+          {:trace, self(), :call, {Postgrex, :query!, 3},
+           "SELECT id FROM public.doc_documents JOIN doc_pages ON true"}
         )
 
         rec = Recorder.snapshot(session)
@@ -736,14 +735,26 @@ defmodule LaserBeamTiaTest do
       assert sel.selected_test_files == ["test/brand_new_test.exs", "test/live_test.exs"]
       assert Selector.format_files(sel) == "test/brand_new_test.exs\ntest/live_test.exs"
 
-      # 2. Wildcard config key `my_app:*` hits on any `my_app:<key>` edit
+      # 2. Wildcard config key `my_app:*` hits on any mapped `my_app:<key>` edit, while
+      # an unmapped boot-time key safely falls back even when another test recorded `my_app:*`.
+      manifest_with_mapped =
+        put_in(manifest, [:units, "test/other_test.exs"], %{
+          modules: [],
+          functions: [],
+          config_keys: ["my_app:known_key"],
+          db_tables: [],
+          files_read: [],
+          test_files: ["test/other_test.exs"],
+          duration_ms: nil
+        })
+
       sel_cfg =
         Selector.select(
-          manifest,
+          manifest_with_mapped,
           %{
             full_fallback_reason: nil,
             modules: [],
-            config_keys: ["my_app:any_key"],
+            config_keys: ["my_app:known_key"],
             db_tables: [],
             files: ["config/runtime.exs"],
             test_files: [],
@@ -752,8 +763,27 @@ defmodule LaserBeamTiaTest do
           cwd: dir
         )
 
-      assert sel_cfg.selected_units == ["test/live_test.exs"]
+      assert sel_cfg.mode == :selective
+      assert "test/live_test.exs" in sel_cfg.selected_units
       assert sel_cfg.reasons_by_unit["test/live_test.exs"] == ["config:my_app:*"]
+
+      sel_unmapped =
+        Selector.select(
+          manifest,
+          %{
+            full_fallback_reason: nil,
+            modules: [],
+            config_keys: ["my_app:boot_only_key"],
+            db_tables: [],
+            files: ["config/runtime.exs"],
+            test_files: [],
+            changed_files: ["config/runtime.exs"]
+          },
+          cwd: dir
+        )
+
+      assert sel_unmapped.mode == :full_fallback
+      assert sel_unmapped.fallback_reason =~ "my_app:boot_only_key"
 
       # 3. Full fallback emits fallback token in format_files and still surfaces new_test_files
       sel_fb =
@@ -948,11 +978,20 @@ defmodule LaserBeamTiaTest do
       assert {:ok, %{modules: [], functions: ["MyApp.Hub.alpha/1", "MyApp.Hub.alpha/2"]}} =
                FunctionDiff.diff_sources(base_src, edited_alpha)
 
-      # 2. Editing @doc right above alpha still marks alpha/1 and alpha/2 (protects doctests!)
+      # 2. Editing an `iex>` doctest `@doc` fails closed to whole module (protects `doctest MyApp.Hub`),
+      # while editing a plain non-doctest `@doc` narrows strictly to `alpha/1..2`
       edited_doc = String.replace(base_src, "alpha(1)", "alpha(2)")
 
-      assert {:ok, %{modules: [], functions: ["MyApp.Hub.alpha/1", "MyApp.Hub.alpha/2"]}} =
+      assert {:ok, %{modules: ["MyApp.Hub"], functions: []}} =
                FunctionDiff.diff_sources(base_src, edited_doc)
+
+      plain_doc_base = String.replace(base_src, "iex> MyApp.Hub.alpha(1)\\n2", "Adds bump to x.")
+
+      plain_doc_edit =
+        String.replace(plain_doc_base, "Adds bump to x.", "Adds bump to x cleanly.")
+
+      assert {:ok, %{modules: [], functions: ["MyApp.Hub.alpha/1", "MyApp.Hub.alpha/2"]}} =
+               FunctionDiff.diff_sources(plain_doc_base, plain_doc_edit)
 
       # 3. Editing module attribute @limit fails closed to whole module
       edited_attr = String.replace(base_src, "@limit 10", "@limit 20")

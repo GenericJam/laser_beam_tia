@@ -2,17 +2,23 @@ defmodule LaserBeamTia.FunctionDiff do
   @moduledoc """
   Sound, fail-closed Elixir AST function-level differ.
 
-  Compares two versions of an Elixir `.ex` source file and determines whether edits are confined
-  strictly to specific `def`/`defp` bodies (narrowing to exact `"Mod.fun/arity"` breakers) or
-  touched module-level structure (`use`, `import`, `alias`, `require`, `@attr`, `@moduledoc`,
-  `defstruct`, `defmacro`, `defguard`, Ash/Ecto DSL blocks, etc. — failing closed to the whole
-  module).
+  Compares two versions of an Elixir `.ex` source file and narrows edits to exact
+  `\"Mod.fun/arity\"` signals whenever changes are confined strictly to existing `def`/`defp`
+  bodies (or their non-doctest `@doc`, `@spec`, `@impl` attributes).
 
-  Default-argument definitions (`def foo(a, b \\\\ 1)`) automatically attribute changes to every
-  generated arity (`foo/1` and `foo/2`). Attributes attached directly above a function (`@doc`,
-  `@spec`, `@impl`) bind to that function so editing a doctest still triggers callers of that
-  function.
+  Automatically fails closed to whole-module invalidation when any of the following occurs:
+  - Module headers change (`use`, `import`, `alias`, `require`, `@attr`, `@moduledoc`,
+    `defstruct`, `defmacro`, `defguard`, Ash/Ecto DSL blocks, etc.).
+  - A `def`/`defp` is reordered across lexical directives (`@attr`, `alias`, `defoverridable`).
+  - A new `def`/`defp` is added or removed (protects `function_exported?/3` optional callbacks).
+  - The module declares `@compile :inline` or `@compile {:inline, ...}` (inlined functions are
+    not attributed to their own JIT counter).
+  - A `@doc` attribute contains an `iex>` doctest (protects `doctest Mod` files).
+  - A function head uses `unquote/1` or `unquote_splicing/1`.
+  - A file contains `defprotocol` / `defimpl` or top-level expressions that changed.
   """
+
+  alias LaserBeamTia.DiffClassifier.AstHelpers
 
   @type diff_result ::
           {:ok, %{modules: [String.t()], functions: [String.t()]}}
@@ -22,8 +28,8 @@ defmodule LaserBeamTia.FunctionDiff do
   Diffs `before_src` and `after_src` at the function level.
 
   Returns `{:ok, %{modules: whole_modules, functions: mfa_strings}}` when both versions parse
-  cleanly, or `:module_fallback` when either version is empty, unparseable, or changes top-level
-  non-module code (e.g. `defprotocol`, `defimpl`, or top-level expressions).
+  cleanly, or `:module_fallback` when either version is empty, unparseable, or edits non-module
+  or protocol definitions.
   """
   @spec diff_sources(String.t(), String.t()) :: diff_result()
   def diff_sources(before_src, after_src)
@@ -41,9 +47,9 @@ defmodule LaserBeamTia.FunctionDiff do
   def diff_sources(_before_src, _after_src), do: :module_fallback
 
   defp analyze_file(ast) do
-    stmts = unwrap_block(ast)
-
-    Enum.reduce_while(stmts, {:ok, %{modules: %{}, other: []}}, fn stmt, {:ok, acc} ->
+    ast
+    |> AstHelpers.unwrap_block()
+    |> Enum.reduce_while({:ok, %{modules: %{}, other: []}}, fn stmt, {:ok, acc} ->
       case extract_module(stmt, []) do
         {:module, mods} ->
           {:cont, {:ok, %{acc | modules: Map.merge(acc.modules, mods)}}}
@@ -58,53 +64,70 @@ defmodule LaserBeamTia.FunctionDiff do
   end
 
   defp extract_module({:defmodule, _, [{:__aliases__, _, parts}, [do: body]]}, prefix) do
-    case resolve_alias(parts, prefix) do
+    case AstHelpers.resolve_alias(parts, prefix) do
       {:ok, full} ->
         mod_name = Enum.join(full, ".")
-        {header, funs, nested_mods} = analyze_module_body(body, full)
-
-        case nested_mods do
-          :unsupported ->
-            :unsupported
-
-          nested_map ->
-            entry = %{header: Enum.reverse(header), functions: funs}
-            {:module, Map.put(nested_map, mod_name, entry)}
-        end
+        analyze_module_entry(mod_name, body, full)
 
       :skip ->
         :unsupported
     end
   end
 
+  defp extract_module({kind, _, _}, _prefix) when kind in [:defprotocol, :defimpl],
+    do: :unsupported
+
   defp extract_module(_node, _prefix), do: :other
 
+  defp analyze_module_entry(mod_name, body, full) do
+    case analyze_module_body(body, full) do
+      {:ok, entry, nested_map} -> {:module, Map.put(nested_map, mod_name, entry)}
+      :unsupported -> :unsupported
+    end
+  end
+
   defp analyze_module_body(body, full_prefix) do
-    stmts = unwrap_block(body)
-    walk_module_stmts(stmts, full_prefix, [], [], %{}, %{})
+    stmts = AstHelpers.unwrap_block(body)
+    walk_module_stmts(stmts, full_prefix, [], [], %{}, %{}, false)
   end
 
-  defp walk_module_stmts([], _prefix, pending_attrs, header, funs, nested) do
-    # Any trailing pending attrs that weren't followed by a def/defp belong to module header.
-    {pending_attrs ++ header, funs, nested}
+  defp walk_module_stmts([], _prefix, pending_attrs, header, funs, nested, has_inline?) do
+    entry = %{
+      header: Enum.reverse(pending_attrs ++ header),
+      functions: funs,
+      has_inline?: has_inline?
+    }
+
+    {:ok, entry, nested}
   end
 
-  defp walk_module_stmts([stmt | rest], prefix, pending_attrs, header, funs, nested) do
+  defp walk_module_stmts([stmt | rest], prefix, pending_attrs, header, funs, nested, has_inline?) do
     case classify_module_stmt(stmt, prefix) do
       {:fn_attr, fp} ->
-        walk_module_stmts(rest, prefix, [fp | pending_attrs], header, funs, nested)
+        walk_module_stmts(rest, prefix, [fp | pending_attrs], header, funs, nested, has_inline?)
 
       {:def_fn, arity_keys, fp} ->
-        combined =
-          (Enum.reverse(pending_attrs) ++ [fp])
-          |> Enum.join("\n")
+        combined = (Enum.reverse(pending_attrs) ++ [fp]) |> Enum.join("\n")
 
         updated_funs =
           Enum.reduce(arity_keys, funs, fn key, acc ->
             Map.update(acc, key, combined, &(&1 <> "\n" <> combined))
           end)
 
-        walk_module_stmts(rest, prefix, [], header, updated_funs, nested)
+        # Preserve lexical position relative to `@attr`/`alias`/`import`/`defoverridable`
+        # by recording a slot marker in `header`. Reordering a `def` across a directive
+        # changes `header` and safely fails closed to whole-module invalidation.
+        slot_marker = {:fn_slot, arity_keys}
+
+        walk_module_stmts(
+          rest,
+          prefix,
+          [],
+          [slot_marker | header],
+          updated_funs,
+          nested,
+          has_inline?
+        )
 
       {:nested_module, nested_mods} ->
         walk_module_stmts(
@@ -113,14 +136,33 @@ defmodule LaserBeamTia.FunctionDiff do
           [],
           pending_attrs ++ header,
           funs,
-          Map.merge(nested, nested_mods)
+          Map.merge(nested, nested_mods),
+          has_inline?
         )
 
       :unsupported ->
-        {header, funs, :unsupported}
+        :unsupported
 
-      {:header, fp} ->
-        walk_module_stmts(rest, prefix, [], [fp | pending_attrs ++ header], funs, nested)
+      {:header, fp, inline_stmt?} ->
+        walk_module_stmts(
+          rest,
+          prefix,
+          [],
+          [fp | pending_attrs ++ header],
+          funs,
+          nested,
+          has_inline? or inline_stmt?
+        )
+    end
+  end
+
+  defp classify_module_stmt({:@, _, [{:doc, _, [doc_val]}]} = node, _prefix) do
+    # Doctests (`iex>`) are executed by `doctest MyMod` test files even when the documented
+    # function was never previously called by any unit test; fail closed to whole-module.
+    if is_binary(doc_val) and String.contains?(doc_val, "iex>") do
+      {:header, Macro.to_string(node), false}
+    else
+      {:fn_attr, Macro.to_string(node)}
     end
   end
 
@@ -129,11 +171,15 @@ defmodule LaserBeamTia.FunctionDiff do
     {:fn_attr, Macro.to_string(node)}
   end
 
+  defp classify_module_stmt({:@, _, [{:compile, _, [arg]}]} = node, _prefix) do
+    {:header, Macro.to_string(node), inline_compile_opt?(arg)}
+  end
+
   defp classify_module_stmt({def_kind, _, [head | _]} = node, _prefix)
        when def_kind in [:def, :defp] do
     case extract_head_arities(head) do
       {:ok, keys} -> {:def_fn, keys, Macro.to_string(node)}
-      :error -> {:header, Macro.to_string(node)}
+      :error -> {:header, Macro.to_string(node), false}
     end
   end
 
@@ -144,18 +190,32 @@ defmodule LaserBeamTia.FunctionDiff do
     end
   end
 
+  defp classify_module_stmt({kind, _, _}, _prefix) when kind in [:defprotocol, :defimpl],
+    do: :unsupported
+
   defp classify_module_stmt(node, _prefix) do
-    {:header, Macro.to_string(node)}
+    {:header, Macro.to_string(node), false}
   end
+
+  defp inline_compile_opt?(:inline), do: true
+  defp inline_compile_opt?({:inline, _}), do: true
+  defp inline_compile_opt?(list) when is_list(list), do: Enum.any?(list, &inline_compile_opt?/1)
+  defp inline_compile_opt?(_), do: false
 
   defp extract_head_arities({:when, _, [call, _guard]}), do: extract_head_arities(call)
 
+  defp extract_head_arities({:unquote, _, _}), do: :error
+
   defp extract_head_arities({name, _, args}) when is_atom(name) and is_list(args) do
-    max_arity = length(args)
-    defaults = Enum.count(args, &match?({:\\, _, _}, &1))
-    min_arity = max_arity - defaults
-    keys = for a <- min_arity..max_arity, do: "#{name}/#{a}"
-    {:ok, keys}
+    if Enum.any?(args, &match?({:unquote_splicing, _, _}, &1)) do
+      :error
+    else
+      max_arity = length(args)
+      defaults = Enum.count(args, &match?({:\\, _, _}, &1))
+      min_arity = max_arity - defaults
+      keys = for a <- min_arity..max_arity, do: "#{name}/#{a}"
+      {:ok, keys}
+    end
   end
 
   defp extract_head_arities({name, _, ctx}) when is_atom(name) and is_atom(ctx) do
@@ -196,41 +256,29 @@ defmodule LaserBeamTia.FunctionDiff do
     do: {[mod_name | mods_acc], funs_acc}
 
   defp compare_module(mod_name, before_mod, after_mod, mods_acc, funs_acc) do
-    if before_mod.header != after_mod.header do
-      {[mod_name | mods_acc], funs_acc}
-    else
-      all_funs =
-        MapSet.union(
-          MapSet.new(Map.keys(before_mod.functions)),
-          MapSet.new(Map.keys(after_mod.functions))
-        )
+    before_keys = MapSet.new(Map.keys(before_mod.functions))
+    after_keys = MapSet.new(Map.keys(after_mod.functions))
 
-      edited =
-        for fun_key <- all_funs,
-            Map.get(before_mod.functions, fun_key) != Map.get(after_mod.functions, fun_key) do
-          "#{mod_name}.#{fun_key}"
+    cond do
+      before_mod.header != after_mod.header ->
+        {[mod_name | mods_acc], funs_acc}
+
+      # Adding/removing functions can change `function_exported?/3` optional callbacks.
+      before_keys != after_keys ->
+        {[mod_name | mods_acc], funs_acc}
+
+      true ->
+        edited =
+          for fun_key <- before_keys,
+              Map.get(before_mod.functions, fun_key) != Map.get(after_mod.functions, fun_key) do
+            "#{mod_name}.#{fun_key}"
+          end
+
+        if edited != [] and (before_mod.has_inline? or after_mod.has_inline?) do
+          {[mod_name | mods_acc], funs_acc}
+        else
+          {mods_acc, edited ++ funs_acc}
         end
-
-      {mods_acc, edited ++ funs_acc}
-    end
-  end
-
-  defp unwrap_block({:__block__, _, stmts}) when is_list(stmts), do: stmts
-  defp unwrap_block(nil), do: []
-  defp unwrap_block(single), do: [single]
-
-  defp resolve_alias(parts, prefix) do
-    resolved =
-      Enum.reduce_while(parts, prefix, fn
-        part, acc when is_atom(part) -> {:cont, acc ++ [Atom.to_string(part)]}
-        {:__MODULE__, _, _}, acc when acc != [] -> {:cont, acc}
-        _other, _acc -> {:halt, :skip}
-      end)
-
-    case resolved do
-      :skip -> :skip
-      [] -> :skip
-      full -> {:ok, full}
     end
   end
 end

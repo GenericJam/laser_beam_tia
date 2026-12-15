@@ -2,6 +2,7 @@ defmodule LaserBeamTia.StressEdgeCasesTest do
   use ExUnit.Case, async: false
 
   alias LaserBeamTia.{DiffClassifier, FunctionDiff, GitBlobs, Manifest, Recorder, Selector}
+  alias Mix.Tasks.LaserBeamTia.Select, as: SelectTask
 
   test "200-file chunked GitBlobs batch_read (>400 KB) completes without OS pipe deadlock" do
     dir =
@@ -208,7 +209,7 @@ defmodule LaserBeamTia.StressEdgeCasesTest do
     # Spaced filename selects cleanly
     out =
       ExUnit.CaptureIO.capture_io(fn ->
-        Mix.Tasks.LaserBeamTia.Select.run([
+        SelectTask.run([
           "--manifest",
           manifest_path,
           "--cwd",
@@ -227,7 +228,7 @@ defmodule LaserBeamTia.StressEdgeCasesTest do
     # Missing/shallow ref fails closed to ALL instead of crashing
     fb =
       ExUnit.CaptureIO.capture_io(fn ->
-        Mix.Tasks.LaserBeamTia.Select.run([
+        SelectTask.run([
           "--manifest",
           manifest_path,
           "--cwd",

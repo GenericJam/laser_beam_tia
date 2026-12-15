@@ -5,6 +5,31 @@ All notable changes to `laser_beam_tia` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-14
+
+### Added
+- **AshPostgres & Phoenix ecosystem hardening:**
+  - Supports AshPostgres `priv/*/tenant_migrations/*.exs` alongside `priv/*/migrations/*.exs`, failing closed on interpolated SQL or dynamic `table/1` calls.
+  - Supports UUID/hyphenated tenant schema prefixes (`"org_550e8400-..."."users"`, `"tenant-1"."invoices"`), `CREATE POLICY ... ON`, `CREATE TRIGGER ... ON`, and iodata SQL in `LaserBeamTia.Recorder.extract_tables/1`.
+  - Full umbrella project auto-discovery (`apps_paths`, `apps/*/test`, `apps/*/test/test_helper.exs`, `apps/*/config/*.exs`) across `LaserBeamTia.ExUnit.maybe_record/1`, `LaserBeamTia.PerFile`, and Mix tasks.
+  - `mix test.tia --dry-run` now lists every selected test file with hit signals and supports `config :laser_beam_tia` project defaults (`:base`, `:always_run`, `:fallback_paths`).
+- **Modular internal architecture & strict static analysis:**
+  - Decomposed `Recorder`, `DiffClassifier`, and `Selector` into small, focused submodules (`Identifiers`, `SqlTables`, `Git`, `CLI`, `Recorder.{Counters,Tracer,EctoTelemetry}`, `DiffClassifier.{AstHelpers,ConfigDiff,MigrationDiff}`, `Selector.Reporter`).
+  - Zero `mix credo --strict` issues, zero `mix dialyzer` warnings, zero `mix docs --warnings-as-errors` warnings, and organized HexDocs module groups (while keeping **zero runtime dependencies**).
+  - Added `test/adversarial_soundness_test.exs` covering 10+ adversarial soundness and security scenarios.
+
+### Fixed
+- **Soundness & BEAM runtime fixes:**
+  - Broadened synthetic BEAM helper regex (`~r/^-(?:inlined-)?(.+?)\/(\d+)-/`) to properly attribute Elixir `-anonymous-`, `-lists^foldl/2-`, `-mc^`, and `-lbc^` helpers.
+  - Non-`String.Chars` config keys (e.g. tuple keys) now format via `inspect/1` instead of crashing the collector, and the collector uses `spawn_monitor` + off-heap message queue + C-level match specs (filtering ignored apps and zero-copy Postgrex SQL extraction) with static `:laser_beam_tia` trace session name.
+  - Fixed dead `map_size(direct_funs) == 0` guard on `%MapSet{}` in `Selector`, operator MFA parsing (`MyApp.Math.//2`), `:call_count` `defp` blind spot (fails closed to module-level), `:code.soft_purge/1` before `:code.load_file/1`, and `:null` JSON encoding/decoding in `Manifest`.
+  - `FunctionDiff` now fails closed on lexical `def` reordering across directives, `@compile :inline`, `iex>` doctest edits, `def unquote(...)`/`unquote_splicing`, and added/removed functions; `AstHelpers` handles leading `Elixir.` roots and nested `defimpl` with implicit `for:` or `for: __MODULE__`.
+  - `ConfigDiff` eliminates the piggyback bypass (any edited conditional/opaque statement fails closed), tracks ordered variable rebindings, ignores pure `#` comment edits, and fails closed when `base_ref: nil`.
+  - `CompilerGraph` captures compile-connected chains (`Consumer --compile--> Macro --runtime--> Helper`), co-defined sibling modules (`@derive`), and `Application.compile_env(app, [])`, with schema validation logging on `compile.elixir`.
+  - `Selector` fails closed on empty manifests, prevents `app:*` from suppressing unmapped boot-time config fallbacks, and strengthens `disjoint?/2` against uncovered-function + new-test collisions.
+- **Git & CLI security fixes:**
+  - Three-dot diffs now read before-blobs from `git merge-base`, separate stderr from `-z` stdout streams, validate refs against option injection (`--base=--quiet` / `--output=...`), use NUL-delimited `git cat-file --batch -Z` with receive timeouts, canonicalize symlinked `cwd` paths (e.g. macOS `/tmp`), validate `Manifest.read/1` JSON types, reject unknown CLI flags, and handle glob metacharacters in directory paths.
+
 ## [0.2.2] - 2026-12-14
 
 ### Fixed

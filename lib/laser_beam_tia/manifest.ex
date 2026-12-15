@@ -1,20 +1,25 @@
 defmodule LaserBeamTia.Manifest do
   @moduledoc """
-  Versioned JSON manifest (schema v2) storing per-unit/per-file runtime dependency maps and
-  compile-time dependency edges recorded inside the BEAM.
+  Versioned JSON manifest (schema v3, backwards-compatible with v2) storing per-unit / per-file
+  runtime dependency signals and compile-time dependency edges recorded inside the BEAM.
 
-  Each unit entry records all breakers touched while running its tests:
+  Each unit entry records all signals touched while running its tests:
   - `modules`: application modules entered during the test run
-  - `config_keys`: `["app:key", ...]` from both runtime `Application.get_env` and compile-time `compile_env`
-  - `db_tables`: SQL table names touched via Ecto Telemetry queries (schema prefix stripped)
-  - `files_read`: repo-relative paths from both runtime `File.*` calls and `@external_resource` attributes
+  - `functions`: exact `\"Mod.fun/arity\"` functions invoked during the test run (OTP 27+ JIT)
+  - `config_keys`: `[\"app:key\", ...]` from runtime `Application` lookups and `compile_env`
+  - `db_tables`: SQL table names touched via Ecto Telemetry and raw Postgrex queries
+  - `files_read`: repo-relative paths from runtime `File.*`/`:file.*`/`Code.*` and `@external_resource`
   - `test_files`: test files executed in this unit
+  - `duration_ms`: measured wall-clock runtime of the unit in milliseconds (optional)
 
   The manifest also carries `compile_dependents` (`%{source_mod => [dependent_mods]}`) so the
   selector transitively expands changed macros, structs, behaviours, and compile-time constants.
   """
 
+  alias LaserBeamTia.Identifiers
+
   @schema_version 3
+  @supported_versions [2, 3]
 
   @type unit_entry :: %{
           modules: [String.t()],
@@ -34,6 +39,7 @@ defmodule LaserBeamTia.Manifest do
           units: %{String.t() => unit_entry()}
         }
 
+  @doc "Builds a normalized schema v3 manifest from a map of `unit_name => unit_entry`."
   @spec new(%{String.t() => unit_entry()}, keyword()) :: t()
   def new(units, opts \\ []) when is_map(units) do
     compile_dependents =
@@ -50,6 +56,7 @@ defmodule LaserBeamTia.Manifest do
     }
   end
 
+  @doc "Serializes `manifest` to JSON and writes it to `path`, creating parent directories."
   @spec write!(t(), Path.t()) :: :ok
   def write!(manifest, path) do
     path |> Path.dirname() |> File.mkdir_p!()
@@ -57,6 +64,7 @@ defmodule LaserBeamTia.Manifest do
     File.write!(path, encoded <> "\n")
   end
 
+  @doc "Reads, JSON-decodes, and validates a manifest from `path`."
   @spec read(Path.t()) :: {:ok, t()} | {:error, term()}
   def read(path) do
     with {:ok, raw} <- File.read(path),
@@ -85,7 +93,7 @@ defmodule LaserBeamTia.Manifest do
     compile_dependents =
       Enum.reduce(manifests, %{}, fn manifest, acc ->
         deps = Map.get(manifest, :compile_dependents, %{})
-        Map.merge(acc, deps, fn _k, a, b -> sort_uniq(a ++ b) end)
+        Map.merge(acc, deps, fn _k, a, b -> Identifiers.sort_uniq(a ++ b) end)
       end)
 
     new(units, git_sha: git_sha, compile_dependents: compile_dependents)
@@ -93,12 +101,12 @@ defmodule LaserBeamTia.Manifest do
 
   defp normalize_entry(entry) do
     %{
-      modules: entry |> field(:modules) |> sort_uniq(),
-      functions: entry |> field(:functions) |> sort_uniq(),
-      config_keys: entry |> field(:config_keys) |> sort_uniq(),
-      db_tables: entry |> field(:db_tables) |> sort_uniq(),
-      files_read: entry |> field(:files_read) |> sort_uniq(),
-      test_files: entry |> field(:test_files) |> sort_uniq(),
+      modules: entry |> field(:modules) |> sort_uniq_strings(),
+      functions: entry |> field(:functions) |> sort_uniq_strings(),
+      config_keys: entry |> field(:config_keys) |> sort_uniq_strings(),
+      db_tables: entry |> field(:db_tables) |> sort_uniq_strings(),
+      files_read: entry |> field(:files_read) |> sort_uniq_strings(),
+      test_files: entry |> field(:test_files) |> sort_uniq_strings(),
       duration_ms:
         normalize_duration(Map.get(entry, :duration_ms) || Map.get(entry, "duration_ms"))
     }
@@ -108,7 +116,7 @@ defmodule LaserBeamTia.Manifest do
   defp normalize_duration(_), do: nil
 
   defp normalize_dependents(deps) when is_map(deps) do
-    Map.new(deps, fn {k, v} -> {to_string(k), sort_uniq(List.wrap(v))} end)
+    Map.new(deps, fn {k, v} -> {to_string(k), sort_uniq_strings(List.wrap(v))} end)
   end
 
   defp normalize_dependents(_), do: %{}
@@ -117,12 +125,12 @@ defmodule LaserBeamTia.Manifest do
     b = normalize_entry(b)
 
     %{
-      modules: sort_uniq(a.modules ++ b.modules),
-      functions: sort_uniq(a.functions ++ b.functions),
-      config_keys: sort_uniq(a.config_keys ++ b.config_keys),
-      db_tables: sort_uniq(a.db_tables ++ b.db_tables),
-      files_read: sort_uniq(a.files_read ++ b.files_read),
-      test_files: sort_uniq(a.test_files ++ b.test_files),
+      modules: Identifiers.sort_uniq(a.modules ++ b.modules),
+      functions: Identifiers.sort_uniq(a.functions ++ b.functions),
+      config_keys: Identifiers.sort_uniq(a.config_keys ++ b.config_keys),
+      db_tables: Identifiers.sort_uniq(a.db_tables ++ b.db_tables),
+      files_read: Identifiers.sort_uniq(a.files_read ++ b.files_read),
+      test_files: Identifiers.sort_uniq(a.test_files ++ b.test_files),
       duration_ms: sum_durations(a.duration_ms, b.duration_ms)
     }
   end
@@ -136,18 +144,17 @@ defmodule LaserBeamTia.Manifest do
     Map.get(map, key) || Map.get(map, Atom.to_string(key)) || []
   end
 
-  defp sort_uniq(list) do
+  defp sort_uniq_strings(list) do
     list
     |> Enum.map(&to_string/1)
-    |> Enum.uniq()
-    |> Enum.sort()
+    |> Identifiers.sort_uniq()
   end
 
   defp to_wire(manifest) do
     %{
       "version" => manifest.version,
       "recorded_at" => manifest.recorded_at,
-      "git_sha" => manifest.git_sha,
+      "git_sha" => nil_to_null(manifest.git_sha),
       "compile_dependents" => manifest.compile_dependents,
       "units" =>
         Map.new(manifest.units, fn {unit, entry} ->
@@ -159,25 +166,99 @@ defmodule LaserBeamTia.Manifest do
              "db_tables" => entry.db_tables,
              "files_read" => entry.files_read,
              "test_files" => entry.test_files,
-             "duration_ms" => entry.duration_ms
+             "duration_ms" => nil_to_null(entry.duration_ms)
            }}
         end)
     }
   end
 
   defp parse_wire(%{"version" => version, "units" => units} = data)
-       when is_integer(version) and is_map(units) do
-    {:ok,
-     %{
-       version: version,
-       recorded_at: Map.get(data, "recorded_at", ""),
-       git_sha: Map.get(data, "git_sha"),
-       compile_dependents: normalize_dependents(Map.get(data, "compile_dependents", %{})),
-       units: Map.new(units, fn {unit, entry} -> {unit, normalize_entry(entry)} end)
-     }}
+       when version in @supported_versions and is_map(units) do
+    with {:ok, parsed_units} <- validate_units(units),
+         {:ok, parsed_deps} <- validate_dependents(Map.get(data, "compile_dependents", %{})),
+         {:ok, recorded_at} <- validate_optional_string(Map.get(data, "recorded_at", "")),
+         {:ok, git_sha} <- validate_optional_string(Map.get(data, "git_sha")) do
+      {:ok,
+       %{
+         version: version,
+         recorded_at: recorded_at || "",
+         git_sha: git_sha,
+         compile_dependents: parsed_deps,
+         units: parsed_units
+       }}
+    end
   end
 
+  defp parse_wire(%{"version" => version}) when is_integer(version),
+    do: {:error, {:unsupported_manifest_version, version}}
+
   defp parse_wire(_other), do: {:error, :invalid_manifest}
+
+  defp validate_units(units) do
+    Enum.reduce_while(units, {:ok, %{}}, &validate_unit_pair/2)
+  end
+
+  defp validate_unit_pair({unit, entry}, {:ok, acc}) when is_binary(unit) and is_map(entry) do
+    case validate_unit_entry(entry) do
+      {:ok, normalized} -> {:cont, {:ok, Map.put(acc, unit, normalized)}}
+      {:error, reason} -> {:halt, {:error, {:invalid_unit, unit, reason}}}
+    end
+  end
+
+  defp validate_unit_pair({unit, _entry}, _acc) do
+    {:halt, {:error, {:invalid_unit, unit, :expected_map}}}
+  end
+
+  defp validate_unit_entry(entry) do
+    with {:ok, modules} <- validate_string_list(Map.get(entry, "modules", [])),
+         {:ok, functions} <- validate_string_list(Map.get(entry, "functions", [])),
+         {:ok, config_keys} <- validate_string_list(Map.get(entry, "config_keys", [])),
+         {:ok, db_tables} <- validate_string_list(Map.get(entry, "db_tables", [])),
+         {:ok, files_read} <- validate_string_list(Map.get(entry, "files_read", [])),
+         {:ok, test_files} <- validate_string_list(Map.get(entry, "test_files", [])),
+         {:ok, duration_ms} <- validate_duration(Map.get(entry, "duration_ms")) do
+      {:ok,
+       %{
+         modules: Identifiers.sort_uniq(modules),
+         functions: Identifiers.sort_uniq(functions),
+         config_keys: Identifiers.sort_uniq(config_keys),
+         db_tables: Identifiers.sort_uniq(db_tables),
+         files_read: Identifiers.sort_uniq(files_read),
+         test_files: Identifiers.sort_uniq(test_files),
+         duration_ms: duration_ms
+       }}
+    end
+  end
+
+  defp validate_dependents(deps) when is_map(deps) do
+    Enum.reduce_while(deps, {:ok, %{}}, fn {k, v}, {:ok, acc} ->
+      with true <- is_binary(k),
+           {:ok, list} <- validate_string_list(v) do
+        {:cont, {:ok, Map.put(acc, k, Identifiers.sort_uniq(list))}}
+      else
+        _ -> {:halt, {:error, {:invalid_compile_dependents, k}}}
+      end
+    end)
+  end
+
+  defp validate_dependents(_), do: {:error, :invalid_compile_dependents}
+
+  defp validate_string_list(list) when is_list(list) do
+    if Enum.all?(list, &is_binary/1), do: {:ok, list}, else: {:error, :expected_string_list}
+  end
+
+  defp validate_string_list(_), do: {:error, :expected_string_list}
+
+  defp nil_to_null(nil), do: :null
+  defp nil_to_null(val), do: val
+
+  defp validate_duration(v) when v in [nil, :null, "nil"], do: {:ok, nil}
+  defp validate_duration(n) when is_integer(n) and n >= 0, do: {:ok, n}
+  defp validate_duration(_), do: {:error, :invalid_duration}
+
+  defp validate_optional_string(v) when v in [nil, :null, "nil"], do: {:ok, nil}
+  defp validate_optional_string(s) when is_binary(s), do: {:ok, s}
+  defp validate_optional_string(_), do: {:error, :expected_string}
 
   defp decode_json(raw) do
     {:ok, :json.decode(raw)}

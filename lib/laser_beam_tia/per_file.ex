@@ -5,11 +5,11 @@ defmodule LaserBeamTia.PerFile do
 
   Because app startup, database migrations/seeds, and `CompilerGraph` extraction happen only once,
   per-file recording adds only a few milliseconds per test file while producing exact per-file
-  dependency manifests — enabling PRs to select only the 3–20 impacted `*_test.exs` files instead
-  of coarse shard buckets.
+  dependency manifests — enabling PRs to select only the impacted `*_test.exs` files instead of
+  coarse shard buckets.
   """
 
-  alias LaserBeamTia.{Manifest, Recorder}
+  alias LaserBeamTia.{Identifiers, Manifest, Recorder}
 
   @type run_result :: %{
           manifest: Manifest.t(),
@@ -25,46 +25,37 @@ defmodule LaserBeamTia.PerFile do
 
   @doc """
   Resolves a list of file paths and/or directories into a sorted, deduplicated list of test file
-  paths matching `pattern` (default `*_test.exs`).
+  paths matching `pattern` (default `*_test.exs`). Safe even when directory paths contain glob
+  metacharacters (`[`, `]`, `{`, `}`, `*`, `?`).
   """
   @spec expand_test_files([Path.t()], keyword()) :: [String.t()]
   def expand_test_files(paths, opts \\ []) when is_list(paths) do
-    cwd = Keyword.get(opts, :cwd, File.cwd!())
+    cwd = opts |> Keyword.get(:cwd, File.cwd!()) |> Identifiers.canonical_path()
     pattern = Keyword.get(opts, :pattern, "*_test.exs")
+    matcher = compile_filename_pattern(pattern)
 
     paths
     |> Enum.flat_map(fn path ->
-      abs = Path.expand(path, cwd)
-
-      cond do
-        File.regular?(abs) ->
-          [abs]
-
-        File.dir?(abs) ->
-          Path.wildcard(Path.join([abs, "**", pattern]))
-
-        true ->
-          Path.wildcard(abs)
-      end
+      abs = path |> Path.expand(cwd) |> Identifiers.canonical_path()
+      expand_single_path(abs, matcher)
     end)
     |> Enum.filter(&File.regular?/1)
-    |> Enum.map(&Path.relative_to(&1, cwd))
-    |> Enum.uniq()
-    |> Enum.sort()
+    |> Enum.map(&Identifiers.normalize_path(&1, cwd))
+    |> Identifiers.sort_uniq()
   end
 
   @doc """
   Executes `test_files` sequentially inside the current BEAM VM, recording a separate manifest
   entry keyed by each repo-relative test file path.
 
-  Options:
+  ## Options
   - `:apps` — list of OTP app atoms to track (required).
   - `:ecto_events` — list of Telemetry event paths to inspect for SQL tables (default `[]`).
   - `:cwd` — repo root directory (default `File.cwd!()`).
   - `:git_sha` — commit SHA attached to the resulting manifest.
-  - `:test_helpers` — list of helper files to require once before the loop
-    (default `["test/test_helper.exs"]` when present).
-  - `:ex_unit_opts` — keyword options passed to `ExUnit.configure/1` after loading test helpers.
+  - `:test_helpers` — helper files to require once before the loop (defaults to
+    `test/test_helper.exs` and any umbrella `apps/*/test/test_helper.exs`).
+  - `:ex_unit_opts` — keyword options merged into `ExUnit.configure/1` after loading test helpers.
   - `:counter_backend` — passed through to `LaserBeamTia.Recorder.start/1`.
   - `:compiler_graph` — optional pre-built `LaserBeamTia.CompilerGraph.t()`.
   """
@@ -72,32 +63,19 @@ defmodule LaserBeamTia.PerFile do
   def record_files(test_files, opts) when is_list(test_files) and is_list(opts) do
     apps = Keyword.fetch!(opts, :apps)
     ecto_events = Keyword.get(opts, :ecto_events, [])
-    cwd = Keyword.get(opts, :cwd, File.cwd!())
+    cwd = opts |> Keyword.get(:cwd, File.cwd!()) |> Identifiers.canonical_path()
     git_sha = Keyword.get(opts, :git_sha)
     ex_unit_opts = Keyword.get(opts, :ex_unit_opts, [])
 
-    test_helpers =
-      Keyword.get_lazy(opts, :test_helpers, fn ->
-        default_helper = Path.join(cwd, "test/test_helper.exs")
-        if File.regular?(default_helper), do: [default_helper], else: []
-      end)
+    test_helpers = Keyword.get_lazy(opts, :test_helpers, fn -> default_test_helpers(cwd) end)
 
     Application.ensure_all_started(:ex_unit)
     Application.put_env(:laser_beam_tia, :per_file_active, true)
 
     try do
-      # Start ExUnit with autorun: false BEFORE requiring test_helper.exs so a project's own
-      # `ExUnit.start(...)` applies project options without scheduling an at_exit autorun.
       ExUnit.start(autorun: false)
-
-      for helper <- test_helpers do
-        abs_helper = Path.expand(helper, cwd)
-        if File.regular?(abs_helper), do: Code.require_file(abs_helper)
-      end
-
-      if ex_unit_opts != [] do
-        ExUnit.configure(ex_unit_opts)
-      end
+      load_test_helpers(test_helpers, cwd)
+      merge_ex_unit_opts(ex_unit_opts)
 
       stashed_after_suite = ExUnit.configuration()[:after_suite] || []
       ExUnit.configure(after_suite: [])
@@ -137,15 +115,95 @@ defmodule LaserBeamTia.PerFile do
     end
   end
 
+  defp expand_single_path(abs, matcher) do
+    cond do
+      File.regular?(abs) -> [abs]
+      File.dir?(abs) -> walk_dir(abs, matcher)
+      true -> Path.wildcard(abs)
+    end
+  end
+
+  defp walk_dir(dir, matcher) do
+    case File.ls(dir) do
+      {:ok, entries} -> Enum.flat_map(entries, &walk_entry(dir, &1, matcher))
+      {:error, _} -> []
+    end
+  end
+
+  defp walk_entry(dir, entry, matcher) do
+    full = Path.join(dir, entry)
+
+    cond do
+      File.dir?(full) -> walk_dir(full, matcher)
+      File.regular?(full) and Regex.match?(matcher, entry) -> [full]
+      true -> []
+    end
+  end
+
+  defp compile_filename_pattern(pattern) do
+    regex_src =
+      pattern
+      |> Regex.escape()
+      |> String.replace("\\*", ".*")
+      |> String.replace("\\?", ".")
+
+    Regex.compile!("^" <> regex_src <> "$")
+  end
+
+  defp default_test_helpers(cwd) do
+    root_helper = Path.join(cwd, "test/test_helper.exs")
+
+    umbrella_helpers =
+      case File.ls(Path.join(cwd, "apps")) do
+        {:ok, entries} ->
+          entries
+          |> Enum.sort()
+          |> Enum.map(&Path.join([cwd, "apps", &1, "test/test_helper.exs"]))
+          |> Enum.filter(&File.regular?/1)
+
+        {:error, _} ->
+          []
+      end
+
+    if File.regular?(root_helper) do
+      [root_helper | umbrella_helpers]
+    else
+      umbrella_helpers
+    end
+  end
+
+  defp load_test_helpers(test_helpers, cwd) do
+    for helper <- test_helpers do
+      abs_helper = Path.expand(helper, cwd)
+      if File.regular?(abs_helper), do: Code.require_file(abs_helper)
+    end
+  end
+
+  defp merge_ex_unit_opts([]), do: :ok
+
+  defp merge_ex_unit_opts(ex_unit_opts) do
+    existing = ExUnit.configuration()
+
+    merged =
+      Enum.map(ex_unit_opts, fn
+        {:exclude, list} -> {:exclude, Enum.uniq((existing[:exclude] || []) ++ list)}
+        {:include, list} -> {:include, Enum.uniq((existing[:include] || []) ++ list)}
+        other -> other
+      end)
+
+    ExUnit.configure(merged)
+  end
+
   defp run_file_loop(test_files, session, cwd) do
     initial_counts = %{total: 0, failures: 0, excluded: 0, skipped: 0}
 
     Enum.reduce(test_files, {%{}, initial_counts, []}, fn file, {units, totals, failed} ->
-      abs_file = Path.expand(file, cwd)
-      rel_file = Path.relative_to(abs_file, cwd)
+      abs_file = file |> Path.expand(cwd) |> Identifiers.canonical_path()
+      rel_file = Identifiers.normalize_path(abs_file, cwd)
 
       Recorder.reset(session)
       t0 = System.monotonic_time(:millisecond)
+      Code.unrequire_files([abs_file])
       Code.require_file(abs_file)
       file_counts = ExUnit.run()
       duration_ms = max(System.monotonic_time(:millisecond) - t0, 0)

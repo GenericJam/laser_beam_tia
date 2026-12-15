@@ -6,12 +6,24 @@ defmodule LaserBeamTia.ExUnit do
   set, so normal local `mix test` runs pay zero overhead. When set, starts `LaserBeamTia.Recorder`
   after `test_helper.exs` finishes global setup and writes the recorded unit + compile graph
   manifest cleanly inside `ExUnit.after_suite/1`.
+
+  Both startup and finish are wrapped in non-fatal `rescue`/`catch` handlers so recorder errors
+  only log a warning and can never fail a test suite.
   """
 
   require Logger
 
-  alias LaserBeamTia.{FailureFormatter, Manifest, Recorder}
+  alias LaserBeamTia.{CLI, FailureFormatter, Git, Identifiers, Manifest, Recorder}
 
+  @doc """
+  Starts opt-in TIA recording when `LASER_BEAM_TIA_OUT` and `LASER_BEAM_TIA_UNIT` are set in the
+  environment; complete no-op otherwise.
+
+  ## Options
+  - `:apps` — OTP app atoms to track (defaults to current Mix app or all umbrella child apps).
+  - `:ecto_events` — Ecto Telemetry query events (auto-discovered from `:ecto_repos` by default).
+  - `:test_files` — explicit test file paths for this unit.
+  """
   @spec maybe_record(keyword()) :: :ok
   def maybe_record(opts \\ []) do
     if Application.get_env(:laser_beam_tia, :per_file_active, false) do
@@ -43,10 +55,13 @@ defmodule LaserBeamTia.ExUnit do
   end
 
   defp start_recording(unit, out, opts) do
-    apps = Keyword.get_lazy(opts, :apps, fn -> [Mix.Project.config()[:app]] end)
-    ecto_events = Keyword.get(opts, :ecto_events, [])
+    apps = Keyword.get_lazy(opts, :apps, &CLI.default_apps/0)
+
+    ecto_events =
+      Keyword.get_lazy(opts, :ecto_events, fn -> Recorder.discover_ecto_events(apps) end)
+
     test_files = Keyword.get_lazy(opts, :test_files, &discover_argv_test_files/0)
-    git_sha = System.get_env("LASER_BEAM_TIA_GIT_SHA") || current_git_sha()
+    git_sha = System.get_env("LASER_BEAM_TIA_GIT_SHA") || Git.head_sha()
 
     Application.ensure_all_started(:ex_unit)
     maybe_attach_failure_formatter()
@@ -63,9 +78,7 @@ defmodule LaserBeamTia.ExUnit do
     record = Recorder.stop(session)
 
     merged_test_files =
-      (record.test_files ++ discover_loaded_test_files(session.cwd))
-      |> Enum.uniq()
-      |> Enum.sort()
+      Identifiers.sort_uniq(record.test_files ++ CLI.discover_loaded_test_files(session.cwd))
 
     record = %{record | test_files: merged_test_files}
 
@@ -112,27 +125,6 @@ defmodule LaserBeamTia.ExUnit do
     end
   end
 
-  defp discover_loaded_test_files(cwd) do
-    for {mod, _} <- :code.all_loaded(),
-        function_exported?(mod, :__ex_unit__, 0),
-        src = safe_compile_source(mod),
-        is_binary(src),
-        rel = src |> Path.expand(cwd) |> Path.relative_to(cwd),
-        String.ends_with?(rel, "_test.exs") do
-      rel
-    end
-  end
-
-  defp safe_compile_source(mod) do
-    case mod.__info__(:compile)[:source] do
-      src when is_list(src) -> List.to_string(src)
-      src when is_binary(src) -> src
-      _ -> nil
-    end
-  rescue
-    _ -> nil
-  end
-
   defp discover_argv_test_files do
     case System.get_env("LASER_BEAM_TIA_TEST_FILES") do
       raw when is_binary(raw) and raw != "" ->
@@ -140,13 +132,6 @@ defmodule LaserBeamTia.ExUnit do
 
       _ ->
         System.argv() |> Enum.filter(&String.ends_with?(&1, "_test.exs"))
-    end
-  end
-
-  defp current_git_sha do
-    case System.cmd("git", ["rev-parse", "HEAD"], stderr_to_stdout: true) do
-      {sha, 0} -> String.trim(sha)
-      _ -> nil
     end
   end
 end
