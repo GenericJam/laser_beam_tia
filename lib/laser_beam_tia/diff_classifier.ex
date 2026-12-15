@@ -520,7 +520,17 @@ defmodule LaserBeamTia.DiffClassifier do
     {_, bindings} =
       Macro.prewalk(ast, %{}, fn
         {:=, _, [{var, _, ctx}, rhs]} = node, acc when is_atom(var) and is_atom(ctx) ->
-          {node, append_entry(acc, var, Macro.to_string(rhs))}
+          entry = %{str: Macro.to_string(rhs), refs: referenced_vars(rhs)}
+
+          updated =
+            Map.update(acc, var, entry, fn existing ->
+              %{
+                str: existing.str <> "\n" <> entry.str,
+                refs: MapSet.union(existing.refs, entry.refs)
+              }
+            end)
+
+          {node, updated}
 
         node, acc ->
           {node, acc}
@@ -533,21 +543,49 @@ defmodule LaserBeamTia.DiffClassifier do
     do: Macro.to_string(value_ast)
 
   defp fingerprint_with_bindings(value_ast, bindings) do
-    {_, referenced} =
-      Macro.prewalk(value_ast, MapSet.new(), fn
+    seeds =
+      value_ast
+      |> referenced_vars()
+      |> Enum.filter(&Map.has_key?(bindings, &1))
+
+    all_vars = expand_binding_vars(seeds, bindings, MapSet.new(seeds))
+
+    bound_ctx =
+      all_vars
+      |> Enum.sort()
+      |> Enum.map_join("\n", fn var -> "#{var}=#{Map.fetch!(bindings, var).str}" end)
+
+    Macro.to_string(value_ast) <> "\n" <> bound_ctx
+  end
+
+  defp referenced_vars(ast) do
+    {_, vars} =
+      Macro.prewalk(ast, MapSet.new(), fn
         {var, _, ctx} = node, acc when is_atom(var) and is_atom(ctx) ->
-          if Map.has_key?(bindings, var), do: {node, MapSet.put(acc, var)}, else: {node, acc}
+          {node, MapSet.put(acc, var)}
 
         node, acc ->
           {node, acc}
       end)
 
-    bound_ctx =
-      referenced
-      |> Enum.sort()
-      |> Enum.map_join("\n", fn var -> "#{var}=#{Map.fetch!(bindings, var)}" end)
+    vars
+  end
 
-    Macro.to_string(value_ast) <> "\n" <> bound_ctx
+  defp expand_binding_vars([], _bindings, visited), do: visited
+
+  defp expand_binding_vars([var | rest], bindings, visited) do
+    refs = Map.fetch!(bindings, var).refs
+
+    {next_queue, next_visited} =
+      Enum.reduce(refs, {rest, visited}, fn ref_var, {q, seen} ->
+        if Map.has_key?(bindings, ref_var) and not MapSet.member?(seen, ref_var) do
+          {[ref_var | q], MapSet.put(seen, ref_var)}
+        else
+          {q, seen}
+        end
+      end)
+
+    expand_binding_vars(next_queue, bindings, next_visited)
   end
 
   defp append_entry(map, key, value_str) do
