@@ -243,4 +243,46 @@ defmodule LaserBeamTia.StressEdgeCasesTest do
 
     assert String.trim(fb) == "ALL"
   end
+
+  test "ExUnit.maybe_record never raises on start or unwritable output path (non-fatal logging)" do
+    prev_out = System.get_env("LASER_BEAM_TIA_OUT")
+    prev_unit = System.get_env("LASER_BEAM_TIA_UNIT")
+    prev_after_suite = ExUnit.configuration()[:after_suite] || []
+
+    on_exit(fn ->
+      ExUnit.configure(after_suite: prev_after_suite)
+
+      if prev_out,
+        do: System.put_env("LASER_BEAM_TIA_OUT", prev_out),
+        else: System.delete_env("LASER_BEAM_TIA_OUT")
+
+      if prev_unit,
+        do: System.put_env("LASER_BEAM_TIA_UNIT", prev_unit),
+        else: System.delete_env("LASER_BEAM_TIA_UNIT")
+    end)
+
+    # 1. Start failure (bad apps option) rescues and logs warning instead of raising
+    System.put_env("LASER_BEAM_TIA_OUT", "/dev/null/impossible/out.json")
+    System.put_env("LASER_BEAM_TIA_UNIT", "crash_test_unit")
+
+    start_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :ok = LaserBeamTia.ExUnit.maybe_record(apps: :not_a_list)
+      end)
+
+    assert start_log =~ "recorder failed to start (non-fatal)"
+
+    # 2. Finish failure (unwritable path /dev/null/impossible/out.json) rescues and logs warning
+    ExUnit.configure(after_suite: [])
+    assert :ok = LaserBeamTia.ExUnit.maybe_record(apps: [:laser_beam_tia])
+
+    [finish_cb] = ExUnit.configuration()[:after_suite]
+
+    finish_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :ok = finish_cb.(%{total: 0, failures: 0, skipped: 0, excluded: 0})
+      end)
+
+    assert finish_log =~ "recorder failed to finish (non-fatal)"
+  end
 end

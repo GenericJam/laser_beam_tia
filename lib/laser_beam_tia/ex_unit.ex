@@ -8,6 +8,8 @@ defmodule LaserBeamTia.ExUnit do
   manifest cleanly inside `ExUnit.after_suite/1`.
   """
 
+  require Logger
+
   alias LaserBeamTia.{FailureFormatter, Manifest, Recorder}
 
   @spec maybe_record(keyword()) :: :ok
@@ -17,12 +19,27 @@ defmodule LaserBeamTia.ExUnit do
     else
       case {System.get_env("LASER_BEAM_TIA_OUT"), System.get_env("LASER_BEAM_TIA_UNIT")} do
         {out, unit} when is_binary(out) and out != "" and is_binary(unit) and unit != "" ->
-          start_recording(unit, out, opts)
+          safe_start_recording(unit, out, opts)
 
         _ ->
           :ok
       end
     end
+  end
+
+  defp safe_start_recording(unit, out, opts) do
+    start_recording(unit, out, opts)
+  rescue
+    error ->
+      Logger.warning(
+        "[laser_beam_tia] recorder failed to start (non-fatal): #{Exception.message(error)}"
+      )
+
+      :ok
+  catch
+    kind, reason ->
+      Logger.warning("[laser_beam_tia] recorder start #{kind} (non-fatal): #{inspect(reason)}")
+      :ok
   end
 
   defp start_recording(unit, out, opts) do
@@ -36,33 +53,49 @@ defmodule LaserBeamTia.ExUnit do
     session = Recorder.start(apps: apps, ecto_events: ecto_events, test_files: test_files)
 
     ExUnit.after_suite(fn _results ->
-      record = Recorder.stop(session)
-
-      merged_test_files =
-        (record.test_files ++ discover_loaded_test_files(session.cwd))
-        |> Enum.uniq()
-        |> Enum.sort()
-
-      record = %{record | test_files: merged_test_files}
-
-      manifest =
-        Manifest.new(%{unit => record},
-          git_sha: git_sha,
-          compile_dependents: session.compiler_graph.compile_dependents
-        )
-
-      Manifest.write!(manifest, out)
-
-      IO.puts(
-        "[laser_beam_tia] recorded unit=#{unit} backend=#{session.backend} " <>
-          "modules=#{length(record.modules)} config_keys=#{length(record.config_keys)} " <>
-          "db_tables=#{length(record.db_tables)} files=#{length(record.files_read)} " <>
-          "test_files=#{length(record.test_files)} " <>
-          "compile_edges=#{map_size(session.compiler_graph.compile_dependents)} -> #{out}"
-      )
+      safe_finish_recording(session, unit, out, git_sha)
     end)
 
     :ok
+  end
+
+  defp safe_finish_recording(session, unit, out, git_sha) do
+    record = Recorder.stop(session)
+
+    merged_test_files =
+      (record.test_files ++ discover_loaded_test_files(session.cwd))
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    record = %{record | test_files: merged_test_files}
+
+    manifest =
+      Manifest.new(%{unit => record},
+        git_sha: git_sha,
+        compile_dependents: session.compiler_graph.compile_dependents
+      )
+
+    Manifest.write!(manifest, out)
+
+    IO.puts(
+      "[laser_beam_tia] recorded unit=#{unit} backend=#{session.backend} " <>
+        "modules=#{length(record.modules)} functions=#{length(record.functions)} " <>
+        "config_keys=#{length(record.config_keys)} db_tables=#{length(record.db_tables)} " <>
+        "files=#{length(record.files_read)} test_files=#{length(record.test_files)} " <>
+        "compile_edges=#{map_size(session.compiler_graph.compile_dependents)} -> #{out}"
+    )
+  rescue
+    error ->
+      Logger.warning(
+        "[laser_beam_tia] recorder failed to finish (non-fatal): #{Exception.message(error)}"
+      )
+
+      :ok
+  catch
+    kind, reason ->
+      Logger.warning("[laser_beam_tia] recorder finish #{kind} (non-fatal): #{inspect(reason)}")
+
+      :ok
   end
 
   defp maybe_attach_failure_formatter do

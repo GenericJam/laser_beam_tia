@@ -5,6 +5,12 @@ All notable changes to `laser_beam_tia` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-14
+
+### Fixed
+- **Crash-proof `LaserBeamTia.ExUnit.maybe_record/1` and `LaserBeamTia.FailureFormatter`:** Wrapped both recorder startup and `ExUnit.after_suite` manifest writing in `rescue`/`catch` logging non-fatal warnings (`Logger.warning`) so recording errors (e.g., unwritable output paths or unexpected runtime states) can never fail a CI test partition.
+- Added function count (`functions=...`) to `LaserBeamTia.ExUnit.maybe_record/1` completion log line.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

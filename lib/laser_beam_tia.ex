@@ -30,7 +30,7 @@ defmodule LaserBeamTia do
 
   @doc "Returns the `LaserBeamTia` package version."
   @spec version() :: String.t()
-  def version, do: "0.2.0"
+  def version, do: "0.2.1"
 
   @doc "Delegates to `LaserBeamTia.Recorder.record/2`."
   @spec record(keyword(), (-> result)) :: {result, Recorder.record()} when result: term()

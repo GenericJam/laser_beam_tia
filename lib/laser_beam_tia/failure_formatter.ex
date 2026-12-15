@@ -45,6 +45,8 @@ defmodule LaserBeamTia.FailureFormatter do
     lines = failed |> Enum.sort() |> Enum.join("\n")
     content = if lines == "", do: "", else: lines <> "\n"
     File.write!(out, content)
+  rescue
+    _ -> :ok
   end
 
   defp write_failed(_state), do: :ok
