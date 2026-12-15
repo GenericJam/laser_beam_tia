@@ -9,11 +9,12 @@ defmodule LaserBeamTia.DiffClassifier do
   full-suite fallbacks wherever a narrower breaker can be proven.
   """
 
-  alias LaserBeamTia.{GitBlobs, Recorder}
+  alias LaserBeamTia.{FunctionDiff, GitBlobs, Recorder}
 
   @type classification :: %{
           full_fallback_reason: String.t() | nil,
           modules: [String.t()],
+          functions: [String.t()],
           config_keys: [String.t()],
           db_tables: [String.t()],
           files: [String.t()],
@@ -50,6 +51,7 @@ defmodule LaserBeamTia.DiffClassifier do
     initial = %{
       full_fallback_reason: nil,
       modules: MapSet.new(),
+      functions: MapSet.new(),
       config_keys: MapSet.new(),
       db_tables: MapSet.new(),
       files: MapSet.new(),
@@ -65,6 +67,7 @@ defmodule LaserBeamTia.DiffClassifier do
     %{
       full_fallback_reason: state.full_fallback_reason,
       modules: state.modules |> Enum.sort(),
+      functions: state.functions |> Enum.sort(),
       config_keys: state.config_keys |> Enum.sort(),
       db_tables: state.db_tables |> Enum.sort(),
       files: state.files |> Enum.sort(),
@@ -379,12 +382,30 @@ defmodule LaserBeamTia.DiffClassifier do
   defp add_file_modules(repo_path, local_path, acc, blobs, cwd, base_ref, head_ref) do
     before_src = read_at(repo_path, base_ref, blobs, cwd)
     after_src = read_at(repo_path, head_ref, blobs, cwd)
-    mods = Enum.uniq(extract_modules(before_src) ++ extract_modules(after_src))
 
-    if mods == [] do
-      set_fallback(acc, "could not extract module name from #{local_path}")
-    else
-      %{acc | modules: Enum.reduce(mods, acc.modules, &MapSet.put(&2, &1))}
+    diff =
+      if is_binary(base_ref) do
+        FunctionDiff.diff_sources(before_src, after_src)
+      else
+        :module_fallback
+      end
+
+    case diff do
+      {:ok, %{modules: mods, functions: funs}} ->
+        %{
+          acc
+          | modules: Enum.reduce(mods, acc.modules, &MapSet.put(&2, &1)),
+            functions: Enum.reduce(funs, acc.functions, &MapSet.put(&2, &1))
+        }
+
+      :module_fallback ->
+        mods = Enum.uniq(extract_modules(before_src) ++ extract_modules(after_src))
+
+        if mods == [] do
+          set_fallback(acc, "could not extract module name from #{local_path}")
+        else
+          %{acc | modules: Enum.reduce(mods, acc.modules, &MapSet.put(&2, &1))}
+        end
     end
   end
 

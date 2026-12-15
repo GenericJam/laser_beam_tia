@@ -4,6 +4,7 @@ defmodule LaserBeamTiaTest do
   alias LaserBeamTia.{
     CompilerGraph,
     DiffClassifier,
+    FunctionDiff,
     GitBlobs,
     Manifest,
     PerFile,
@@ -65,7 +66,7 @@ defmodule LaserBeamTiaTest do
       Manifest.write!(merged, merged_path)
       assert {:ok, reread} = Manifest.read(merged_path)
 
-      assert reread.version == 2
+      assert reread.version == 3
       assert reread.git_sha == "abc123"
       assert Map.keys(reread.units) |> Enum.sort() == ["unit_a", "unit_b"]
       assert reread.compile_dependents["MyApp.Macros"] == ["MyApp.Alpha", "MyApp.Beta"]
@@ -86,6 +87,8 @@ defmodule LaserBeamTiaTest do
 
       assert val == 42
       assert "LaserBeamTia.Manifest" in rec.modules
+      assert "LaserBeamTia.Manifest.new/1" in rec.functions
+      refute "LaserBeamTia.Manifest.merge/2" in rec.functions
       assert "laser_beam_tia:sample_breaker_key" in rec.config_keys
       assert "mix.exs" in rec.files_read
     end
@@ -923,6 +926,116 @@ defmodule LaserBeamTiaTest do
       md = Selector.format_markdown(sel_new)
       assert md =~ "`1/3` targets: 0 existing + 1 new, would skip **66.7%**"
       assert md =~ "| `test/install_mcp_test.exs` | Run | new_test |"
+    end
+
+    test "FunctionDiff + MFA selection narrows hub-module edits, catches doctests/headers, reports uncovered functions, orders fail-fast, and checks disjoint?/2" do
+      base_src = """
+      defmodule MyApp.Hub do
+        @limit 10
+
+        @doc "iex> MyApp.Hub.alpha(1)\\n2"
+        def alpha(x, bump \\\\ 1), do: x + bump
+
+        def beta, do: :ok
+
+        def unused_fn, do: :old
+      end
+      """
+
+      # 1. Editing only alpha/1..2 body isolates alpha/1 and alpha/2 (NOT beta/0, NOT whole module)
+      edited_alpha = String.replace(base_src, "x + bump", "x + bump + 1")
+
+      assert {:ok, %{modules: [], functions: ["MyApp.Hub.alpha/1", "MyApp.Hub.alpha/2"]}} =
+               FunctionDiff.diff_sources(base_src, edited_alpha)
+
+      # 2. Editing @doc right above alpha still marks alpha/1 and alpha/2 (protects doctests!)
+      edited_doc = String.replace(base_src, "alpha(1)", "alpha(2)")
+
+      assert {:ok, %{modules: [], functions: ["MyApp.Hub.alpha/1", "MyApp.Hub.alpha/2"]}} =
+               FunctionDiff.diff_sources(base_src, edited_doc)
+
+      # 3. Editing module attribute @limit fails closed to whole module
+      edited_attr = String.replace(base_src, "@limit 10", "@limit 20")
+
+      assert {:ok, %{modules: ["MyApp.Hub"], functions: []}} =
+               FunctionDiff.diff_sources(base_src, edited_attr)
+
+      # 4. Pure # comment edit emits no module/function breakers
+      edited_comment = base_src <> "\n# trailing note\n"
+
+      assert {:ok, %{modules: [], functions: []}} =
+               FunctionDiff.diff_sources(base_src, edited_comment)
+
+      manifest =
+        Manifest.new(%{
+          "test/alpha_slow_test.exs" => %{
+            modules: ["MyApp.Hub"],
+            functions: ["MyApp.Hub.alpha/1"],
+            config_keys: [],
+            db_tables: [],
+            files_read: [],
+            test_files: ["test/alpha_slow_test.exs"],
+            duration_ms: 4_500
+          },
+          "test/alpha_fast_test.exs" => %{
+            modules: ["MyApp.Hub"],
+            functions: ["MyApp.Hub.alpha/2"],
+            config_keys: [],
+            db_tables: [],
+            files_read: [],
+            test_files: ["test/alpha_fast_test.exs"],
+            duration_ms: 120
+          },
+          "test/beta_test.exs" => %{
+            modules: ["MyApp.Hub"],
+            functions: ["MyApp.Hub.beta/0"],
+            config_keys: [],
+            db_tables: [],
+            files_read: [],
+            test_files: ["test/beta_test.exs"],
+            duration_ms: 80
+          }
+        })
+
+      sel_alpha =
+        Selector.select(manifest, %{
+          full_fallback_reason: nil,
+          modules: [],
+          functions: ["MyApp.Hub.alpha/1", "MyApp.Hub.alpha/2", "MyApp.Hub.unused_fn/0"],
+          config_keys: [],
+          db_tables: [],
+          files: ["lib/my_app/hub.ex"],
+          test_files: [],
+          changed_files: ["lib/my_app/hub.ex"]
+        })
+
+      assert sel_alpha.mode == :selective
+      # beta_test.exs is skipped even though it touched MyApp.Hub!
+      assert sel_alpha.skipped_units == ["test/beta_test.exs"]
+      # Fail-fast ordering puts fastest alpha test first!
+      assert sel_alpha.selected_test_files == [
+               "test/alpha_fast_test.exs",
+               "test/alpha_slow_test.exs"
+             ]
+
+      # Untested-Diff X-Ray catches unused_fn/0!
+      assert sel_alpha.uncovered_functions == ["MyApp.Hub.unused_fn/0"]
+      assert Selector.format_markdown(sel_alpha) =~ "Untested diff"
+
+      sel_beta =
+        Selector.select(manifest, %{
+          full_fallback_reason: nil,
+          modules: [],
+          functions: ["MyApp.Hub.beta/0"],
+          config_keys: [],
+          db_tables: [],
+          files: ["lib/my_app/hub.ex"],
+          test_files: [],
+          changed_files: ["lib/my_app/hub.ex"]
+        })
+
+      assert Selector.disjoint?(sel_alpha, sel_beta) == true
+      assert Selector.disjoint?(sel_alpha, sel_alpha) == false
     end
   end
 end

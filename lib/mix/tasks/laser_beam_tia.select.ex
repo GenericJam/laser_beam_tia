@@ -75,6 +75,7 @@ defmodule Mix.Tasks.LaserBeamTia.Select do
           %{
             full_fallback_reason: reason,
             modules: [],
+            functions: [],
             config_keys: [],
             db_tables: [],
             files: [],

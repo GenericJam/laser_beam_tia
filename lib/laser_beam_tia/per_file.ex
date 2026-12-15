@@ -145,9 +145,11 @@ defmodule LaserBeamTia.PerFile do
       rel_file = Path.relative_to(abs_file, cwd)
 
       Recorder.reset(session)
+      t0 = System.monotonic_time(:millisecond)
       Code.require_file(abs_file)
       file_counts = ExUnit.run()
-      record = Recorder.snapshot(session, test_files: [rel_file])
+      duration_ms = max(System.monotonic_time(:millisecond) - t0, 0)
+      record = Recorder.snapshot(session, test_files: [rel_file], duration_ms: duration_ms)
 
       updated_totals = %{
         total: totals.total + Map.get(file_counts, :total, 0),

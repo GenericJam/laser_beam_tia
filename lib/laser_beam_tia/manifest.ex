@@ -14,14 +14,16 @@ defmodule LaserBeamTia.Manifest do
   selector transitively expands changed macros, structs, behaviours, and compile-time constants.
   """
 
-  @schema_version 2
+  @schema_version 3
 
   @type unit_entry :: %{
           modules: [String.t()],
+          functions: [String.t()],
           config_keys: [String.t()],
           db_tables: [String.t()],
           files_read: [String.t()],
-          test_files: [String.t()]
+          test_files: [String.t()],
+          duration_ms: non_neg_integer() | nil
         }
 
   @type t :: %{
@@ -92,12 +94,18 @@ defmodule LaserBeamTia.Manifest do
   defp normalize_entry(entry) do
     %{
       modules: entry |> field(:modules) |> sort_uniq(),
+      functions: entry |> field(:functions) |> sort_uniq(),
       config_keys: entry |> field(:config_keys) |> sort_uniq(),
       db_tables: entry |> field(:db_tables) |> sort_uniq(),
       files_read: entry |> field(:files_read) |> sort_uniq(),
-      test_files: entry |> field(:test_files) |> sort_uniq()
+      test_files: entry |> field(:test_files) |> sort_uniq(),
+      duration_ms:
+        normalize_duration(Map.get(entry, :duration_ms) || Map.get(entry, "duration_ms"))
     }
   end
+
+  defp normalize_duration(n) when is_integer(n) and n >= 0, do: n
+  defp normalize_duration(_), do: nil
 
   defp normalize_dependents(deps) when is_map(deps) do
     Map.new(deps, fn {k, v} -> {to_string(k), sort_uniq(List.wrap(v))} end)
@@ -110,12 +118,19 @@ defmodule LaserBeamTia.Manifest do
 
     %{
       modules: sort_uniq(a.modules ++ b.modules),
+      functions: sort_uniq(a.functions ++ b.functions),
       config_keys: sort_uniq(a.config_keys ++ b.config_keys),
       db_tables: sort_uniq(a.db_tables ++ b.db_tables),
       files_read: sort_uniq(a.files_read ++ b.files_read),
-      test_files: sort_uniq(a.test_files ++ b.test_files)
+      test_files: sort_uniq(a.test_files ++ b.test_files),
+      duration_ms: sum_durations(a.duration_ms, b.duration_ms)
     }
   end
+
+  defp sum_durations(nil, nil), do: nil
+  defp sum_durations(a, nil), do: a
+  defp sum_durations(nil, b), do: b
+  defp sum_durations(a, b), do: a + b
 
   defp field(map, key) do
     Map.get(map, key) || Map.get(map, Atom.to_string(key)) || []
@@ -139,10 +154,12 @@ defmodule LaserBeamTia.Manifest do
           {unit,
            %{
              "modules" => entry.modules,
+             "functions" => entry.functions,
              "config_keys" => entry.config_keys,
              "db_tables" => entry.db_tables,
              "files_read" => entry.files_read,
-             "test_files" => entry.test_files
+             "test_files" => entry.test_files,
+             "duration_ms" => entry.duration_ms
            }}
         end)
     }

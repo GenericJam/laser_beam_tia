@@ -50,10 +50,12 @@ defmodule LaserBeamTia.Recorder do
 
   @type record :: %{
           modules: [String.t()],
+          functions: [String.t()],
           config_keys: [String.t()],
           db_tables: [String.t()],
           files_read: [String.t()],
-          test_files: [String.t()]
+          test_files: [String.t()],
+          duration_ms: non_neg_integer() | nil
         }
 
   @doc """
@@ -177,7 +179,7 @@ defmodule LaserBeamTia.Recorder do
 
   @doc """
   Snapshots all breakers captured since `start/1` or the last `reset/1` without stopping the
-  recording session. Accepts optional `:test_files` to override the session's default list.
+  recording session. Accepts optional `:test_files` and `:duration_ms`.
   """
   @spec snapshot(session(), keyword()) :: record()
   def snapshot(
@@ -185,19 +187,20 @@ defmodule LaserBeamTia.Recorder do
         opts \\ []
       ) do
     sync_traces(session.trace_session)
-    hit_mods = harvest_called_modules(backend, app_mods)
+    {hit_mods, hit_funs} = harvest_called(backend, app_mods)
     collected = snapshot_collector(collector)
     test_files = Keyword.get(opts, :test_files, session.test_files)
-    build_record(hit_mods, collected, session, test_files)
+    duration_ms = Keyword.get(opts, :duration_ms)
+    build_record(hit_mods, hit_funs, collected, session, test_files, duration_ms)
   end
 
   @doc "Stops a recording session, detaches counters/tracing/telemetry, and returns the record."
   @spec stop(session()) :: record()
   def stop(%{app_mods: app_mods, backend: backend, collector: collector} = session) do
-    hit_mods =
+    {hit_mods, hit_funs} =
       try do
         sync_traces(session.trace_session)
-        harvest_called_modules(backend, app_mods)
+        harvest_called(backend, app_mods)
       after
         disable_global_tracing(session.trace_session)
         disable_counters(backend, app_mods)
@@ -205,10 +208,10 @@ defmodule LaserBeamTia.Recorder do
       end
 
     collected = drain_collector(collector)
-    build_record(hit_mods, collected, session, session.test_files)
+    build_record(hit_mods, hit_funs, collected, session, session.test_files, nil)
   end
 
-  defp build_record(hit_mods, collected, session, test_files) do
+  defp build_record(hit_mods, hit_funs, collected, session, test_files, duration_ms) do
     mod_names = hit_mods |> Enum.map(&module_name/1) |> Enum.uniq() |> Enum.sort()
     graph = session.compiler_graph
 
@@ -220,13 +223,15 @@ defmodule LaserBeamTia.Recorder do
 
     %{
       modules: mod_names,
+      functions: sort_uniq(hit_funs),
       config_keys: (Enum.to_list(collected.config_keys) ++ compile_env_keys) |> sort_uniq(),
       db_tables: collected.db_tables |> Enum.sort(),
       files_read: (Enum.to_list(collected.files_read) ++ external_files) |> sort_uniq(),
       test_files:
         test_files
         |> Enum.map(&normalize_path(&1, session.cwd))
-        |> sort_uniq()
+        |> sort_uniq(),
+      duration_ms: duration_ms
     }
   end
 
@@ -346,18 +351,60 @@ defmodule LaserBeamTia.Recorder do
     end
   end
 
-  defp harvest_called_modules(:function_counters, app_mods) do
-    Enum.filter(app_mods, &jit_module_called?/1)
+  @anon_helper_re ~r/^-(?:inlined-)?(.+?)\/(\d+)-(?:fun|lc|bc|inlined)/
+  @ignored_meta_funs [{:__info__, 1}, {:module_info, 0}, {:module_info, 1}]
+
+  defp harvest_called(backend, app_mods) do
+    Enum.reduce(app_mods, {[], []}, fn mod, {mods_acc, funs_acc} ->
+      case called_functions_of(backend, mod) do
+        [] ->
+          {mods_acc, funs_acc}
+
+        funs ->
+          mod_str = module_name(mod)
+
+          formatted =
+            funs
+            |> Enum.flat_map(&normalize_mfa(mod_str, &1))
+
+          {[mod | mods_acc], formatted ++ funs_acc}
+      end
+    end)
   end
 
-  defp harvest_called_modules(:call_count, app_mods) do
-    Enum.filter(app_mods, &trace_module_called?/1)
-  end
-
-  defp jit_module_called?(mod) do
+  defp called_functions_of(:function_counters, mod) do
     case safe_get_coverage(mod) do
-      {:ok, list} -> Enum.any?(list, fn {_fa, count} -> is_integer(count) and count > 0 end)
-      :error -> false
+      {:ok, list} ->
+        for {fa, count} <- list, is_integer(count) and count > 0, do: fa
+
+      :error ->
+        []
+    end
+  end
+
+  defp called_functions_of(:call_count, mod) do
+    mod.__info__(:functions)
+    |> Enum.filter(fn {f, a} ->
+      case :erlang.trace_info({mod, f, a}, :call_count) do
+        {:call_count, n} when is_integer(n) and n > 0 -> true
+        _ -> false
+      end
+    end)
+  rescue
+    _ -> []
+  end
+
+  defp normalize_mfa(_mod_str, fa) when fa in @ignored_meta_funs, do: []
+
+  defp normalize_mfa(mod_str, {fun, arity}) when is_atom(fun) and is_integer(arity) do
+    fun_str = Atom.to_string(fun)
+
+    case Regex.run(@anon_helper_re, fun_str) do
+      [_, parent_fun, parent_arity] ->
+        ["#{mod_str}.#{parent_fun}/#{parent_arity}"]
+
+      nil ->
+        ["#{mod_str}.#{fun_str}/#{arity}"]
     end
   end
 
@@ -368,18 +415,6 @@ defmodule LaserBeamTia.Recorder do
     end
   rescue
     _ -> :error
-  end
-
-  defp trace_module_called?(mod) do
-    mod.__info__(:functions)
-    |> Enum.any?(fn {f, a} ->
-      case :erlang.trace_info({mod, f, a}, :call_count) do
-        {:call_count, n} when is_integer(n) and n > 0 -> true
-        _ -> false
-      end
-    end)
-  rescue
-    _ -> false
   end
 
   defp enable_global_tracing(collector) do

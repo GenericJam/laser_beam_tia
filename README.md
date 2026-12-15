@@ -6,7 +6,7 @@
 
 `LaserBeamTia` replaces blind full-suite CI runs and brittle static-only test pickers with **seven deterministic BEAM signals** captured directly inside the Erlang VM:
 
-1. **Modules executed** — OTP 27+ native JIT `:code.set_coverage_mode(:function_counters)` (~4 ms to read 800+ modules, near-zero runtime overhead), automatically falling back to `:erlang.trace_pattern(:call_count)` on non-JIT runtimes.
+1. **Exact functions executed (`{Module, fun, arity}`)** — OTP 27+ native JIT `:code.set_coverage_mode(:function_counters)` (~4 ms to read 800+ modules, near-zero runtime overhead) paired with sound Elixir AST function diffing (`LaserBeamTia.FunctionDiff`). Editing one helper inside a large hub module selects only tests that actually reached that function (failing closed to the whole module on `@attr`/`use`/`defmacro`/Ash DSL edits), with automatic `:erlang.trace_pattern(:call_count)` fallback on non-JIT runtimes.
 2. **Compile-time, macro & protocol dependencies** — reads Elixir's `compile.elixir` manifest (single-app or umbrella) to expand changed macros, structs, behaviours, protocols, and Ash/Phoenix DSL extensions transitively without forcing a full-suite fallback.
 3. **Compile-time config keys (`Application.compile_env`)** — captured per module from `compile.elixir`, even when a test never calls `Application.get_env` at runtime.
 4. **Runtime config keys (`Application.{get_env,fetch_env,fetch_env!,get_all_env}`)** — captured through isolated OTP 27+ `:trace` sessions (`:trace.session_create/3`, never interfering with `:dbg` or user tracers) and paired with epoch-aware AST diffing of `config/*.exs` (untouched `import_config "#{config_env()}.exs"` does *not* trigger a false fallback; unmapped boot-time or dependency config keys safely fall back).
@@ -54,7 +54,7 @@ Add `laser_beam_tia` to your `deps` in `mix.exs` (zero transitive runtime depend
 ```elixir
 def deps do
   [
-    {:laser_beam_tia, "~> 0.1", only: [:dev, :test]}
+    {:laser_beam_tia, "~> 0.2", only: [:dev, :test]}
   ]
 end
 ```
@@ -71,6 +71,15 @@ LaserBeamTia.ExUnit.maybe_record(
 ---
 
 ## Mix Tasks
+
+### Zero-config runner (`mix test.tia`)
+
+```console
+mix test.tia --record          # Record per-file MFA manifest to .laser_beam_tia/manifest.json
+mix test.tia                   # Run impacted tests for local working-tree edits (fail-fast ordered)
+mix test.tia --ci              # Run impacted tests for origin/main...HEAD
+mix test.tia --dry-run         # Print selected files + any untested changed functions
+```
 
 ### 1. Per-file recording (finest granularity, single BEAM VM)
 
@@ -156,7 +165,7 @@ mix laser_beam_tia.select --manifest tmp/tia/manifest.json --cwd /path/to/repo \
 
 We believe TIA tools should be candid about their boundaries:
 
-1. **Module-level granularity in v0.1.0:** While `LaserBeamTia` records per-`*_test.exs` file manifests, edited `.ex` files currently map to module names (`defmodule` / `defprotocol` / `defimpl`). Editing one helper inside a large hub module selects all test files that called any function in that module (safe over-selection, never a false negative). Function-level `{M, F, A}` JIT counters + AST function-body hashing are on the v0.2.0 roadmap.
+1. **Fail-closed module boundaries:** `LaserBeamTia.FunctionDiff` narrows edits strictly to `{Module, fun, arity}` when only `def`/`defp` bodies (or their attached `@doc`/`@spec`) change. Any edit to module headers (`use`, `@attr`, `@moduledoc`, `defstruct`, `defmacro`, Ash/Ecto DSL blocks) intentionally fails closed to the whole module and its transitive `compile_dependents` (safe over-selection, never a false negative). Pure `#` comment edits trigger zero function breakers while still running any test that reads the `.ex` source file via `File.*`.
 2. **Sequential per-file recording:** Because OTP 27+ JIT coverage counters are VM-global, `--per-file` executes test files sequentially inside each shard (paying VM boot & DB seeding once per shard). Run `--per-file` on `main` or nightly across your existing CI shards, while PRs execute selected files with full `async: true` parallelism.
 3. **Indirect runtime couplings:** Couplings mediated purely through opaque external side effects (e.g. a remote HTTP service, OS environment variables mutated outside `config/*.exs`, or raw `:ets`/`:persistent_term` mutations without calling a shared app module) are outside runtime module/config/SQL/file tracing. Keep critical repo-wide invariants in `--always-run` and keep a nightly full-suite run on `main`.
 4. **Shadow-first rollout recommended:** Run `laser_beam_tia.select --failed-units ... --format markdown` in non-blocking shadow mode for 24–48 hours of real PRs to verify `0 MISSED` failures before switching PRs to selective execution.
