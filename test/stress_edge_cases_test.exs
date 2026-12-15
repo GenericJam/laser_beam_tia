@@ -285,4 +285,19 @@ defmodule LaserBeamTia.StressEdgeCasesTest do
 
     assert finish_log =~ "recorder failed to finish (non-fatal)"
   end
+
+  test "Recorder resets :code coverage mode to :none after loading app modules while retaining counters" do
+    if Recorder.function_counters_supported?() do
+      session = Recorder.start(apps: [:laser_beam_tia], counter_backend: :function_counters)
+
+      try do
+        assert :code.get_coverage_mode() == :none
+        _ = LaserBeamTia.version()
+      after
+        record = Recorder.stop(session)
+        assert "LaserBeamTia" in record.modules
+        assert "LaserBeamTia.version/0" in record.functions
+      end
+    end
+  end
 end

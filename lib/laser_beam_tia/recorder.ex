@@ -292,8 +292,15 @@ defmodule LaserBeamTia.Recorder do
   defp enable_counters(:function_counters, app_mods) do
     :code.set_coverage_mode(:function_counters)
 
-    for mod <- app_mods do
-      ensure_counter_loaded(mod)
+    try do
+      for mod <- app_mods do
+        ensure_counter_loaded(mod)
+      end
+    after
+      # Already-loaded app modules retain their native JIT counters after switching back to :none,
+      # while dynamically compiled test/Mox modules stop allocating asmjit coverage blocks
+      # (preventing OTP 28 asmjit JitAllocator assertion aborts on 4,000+ module suites).
+      :code.set_coverage_mode(:none)
     end
   end
 
