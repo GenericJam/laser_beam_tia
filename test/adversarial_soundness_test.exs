@@ -565,6 +565,35 @@ defmodule LaserBeamTia.AdversarialSoundnessTest do
     assert sel.selected_units == ["test/consumer_test.exs", "test/helper_target_fun_test.exs"]
   end
 
+  test "Manifest.write!/2 and read/1 support transparent .json.gz compression" do
+    dir = make_tmp_dir("gzip_manifest")
+    gz_path = Path.join(dir, "manifest.json.gz")
+
+    manifest =
+      Manifest.new(
+        %{
+          "test/a_test.exs" => %{
+            modules: ["MyApp.Billing"],
+            functions: ["MyApp.Billing.charge/2"],
+            config_keys: ["my_app:stripe"],
+            db_tables: ["invoices"],
+            files_read: [],
+            test_files: ["test/a_test.exs"],
+            duration_ms: 42
+          }
+        },
+        git_sha: "abc123",
+        compile_dependents: %{"MyApp.Macro" => ["MyApp.Billing"]}
+      )
+
+    Manifest.write!(manifest, gz_path)
+    assert <<0x1F, 0x8B, _::binary>> = File.read!(gz_path)
+    assert {:ok, loaded} = Manifest.read(gz_path)
+    assert loaded.git_sha == "abc123"
+    assert loaded.units["test/a_test.exs"].functions == ["MyApp.Billing.charge/2"]
+    assert loaded.compile_dependents == %{"MyApp.Macro" => ["MyApp.Billing"]}
+  end
+
   defp make_tmp_dir(tag) do
     dir =
       Path.join(System.tmp_dir!(), "laser_beam_tia_#{tag}_#{System.unique_integer([:positive])}")
