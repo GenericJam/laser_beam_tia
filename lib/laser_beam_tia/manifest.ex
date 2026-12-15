@@ -56,12 +56,14 @@ defmodule LaserBeamTia.Manifest do
     }
   end
 
-  @doc "Serializes `manifest` to JSON and writes it to `path`, creating parent directories."
+  @doc "Serializes `manifest` to JSON and writes it atomically to `path`, creating parent dirs."
   @spec write!(t(), Path.t()) :: :ok
   def write!(manifest, path) do
     path |> Path.dirname() |> File.mkdir_p!()
     encoded = manifest |> to_wire() |> :json.encode() |> IO.iodata_to_binary()
-    File.write!(path, encoded <> "\n")
+    tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
+    File.write!(tmp, encoded <> "\n")
+    File.rename!(tmp, path)
   end
 
   @doc "Reads, JSON-decodes, and validates a manifest from `path`."

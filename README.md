@@ -16,6 +16,43 @@
 
 ---
 
+## Drop-In Setup (2 Minutes)
+
+Add `laser_beam_tia` to your `deps` in `mix.exs` (zero runtime dependencies; never shipped in releases):
+
+```elixir
+def deps do
+  [
+    {:laser_beam_tia, "~> 0.3", only: [:dev, :test]}
+  ]
+end
+```
+
+Run the one-command initializer:
+
+```console
+mix laser_beam_tia.init              # adds .laser_beam_tia/ to .gitignore
+mix laser_beam_tia.init --ci github  # also generates a self-updating GitHub Actions workflow
+                                     # (--rebuild-schedule weekly | nightly | off)
+```
+
+Then just use `mix test.tia` locally:
+
+```console
+mix test.tia --update          # records initial index on first run; after that, runs only impacted
+                               # tests and incrementally patches their entries in place!
+mix test.tia                   # read-only selective run against current index
+mix test.tia --dry-run         # print selected test files, hit signals, and any uncovered functions
+```
+
+For opt-in unit recording inside an existing `mix test` invocation, optionally add one line at the bottom of `test/test_helper.exs` (complete no-op unless `LASER_BEAM_TIA_OUT` and `LASER_BEAM_TIA_UNIT` are set; strictly non-fatal on errors):
+
+```elixir
+LaserBeamTia.ExUnit.maybe_record()
+```
+
+---
+
 ## Real-World Benchmarks (Dogfooded on Production Ash + Ecto Repos)
 
 Measured on two production Elixir 1.19 / OTP 28 Ash + Ecto repositories — **Grimoire** (`368` test files, `181,267` recorded MFA call edges, `204` compile-graph nodes) and **Trellys Engine** (`4,792` BEAM modules, `2,306` test files, `1,180` compile-graph nodes):
@@ -56,43 +93,6 @@ Head-to-head **v2 (module-level)** vs **v3 (function-level MFA)** on 8 consecuti
 
 ---
 
-## Drop-In Setup (2 Minutes)
-
-Add `laser_beam_tia` to your `deps` in `mix.exs` (zero runtime dependencies; never shipped in releases):
-
-```elixir
-def deps do
-  [
-    {:laser_beam_tia, "~> 0.3", only: [:dev, :test]}
-  ]
-end
-```
-
-Run the one-command initializer:
-
-```console
-mix laser_beam_tia.init              # adds .laser_beam_tia/ to .gitignore
-mix laser_beam_tia.init --ci github  # also generates a self-updating GitHub Actions workflow
-                                     # (--rebuild-schedule weekly | nightly | off)
-```
-
-Then just use `mix test.tia` locally:
-
-```console
-mix test.tia --update          # records initial index on first run; after that, runs only impacted
-                               # tests and incrementally patches their entries in place!
-mix test.tia                   # read-only selective run against current index
-mix test.tia --dry-run         # print selected test files, hit signals, and any uncovered functions
-```
-
-For opt-in unit recording inside an existing `mix test` invocation, optionally add one line at the bottom of `test/test_helper.exs` (complete no-op unless `LASER_BEAM_TIA_OUT` and `LASER_BEAM_TIA_UNIT` are set; strictly non-fatal on errors):
-
-```elixir
-LaserBeamTia.ExUnit.maybe_record()
-```
-
----
-
 ## Mix Tasks
 
 ### Zero-config runner (`mix test.tia`)
@@ -101,7 +101,7 @@ LaserBeamTia.ExUnit.maybe_record()
 mix test.tia --update          # Run impacted tests and incrementally patch .laser_beam_tia/manifest.json
 mix test.tia --record          # Force a full clean per-file baseline rebuild
 mix test.tia                   # Run impacted tests for local working-tree edits (fail-fast ordered)
-mix test.tia --ci              # Run impacted tests for origin/main...HEAD
+mix test.tia --ci              # Run impacted tests for origin/HEAD...HEAD
 mix test.tia --dry-run         # Print selected test files, hit signals, and any uncovered functions
 ```
 
@@ -120,94 +120,61 @@ config :laser_beam_tia,
 Enables OTP 27+ `:function_counters` before `app.start`, auto-discovers Ecto repos from `:ecto_repos` (single-app or umbrella), and resets JIT counters and trace sessions synchronously between each `*_test.exs` file:
 
 ```console
-mix laser_beam_tia.record --per-file --out tmp/tia/manifest.json -- test/
+mix laser_beam_tia.record --per-file --out .laser_beam_tia/manifest.json -- test/
 ```
 
-Supports `--partitions N` (with `MIX_TEST_PARTITION`), `--failed-out <path>`, `--no-deps-check`, `--no-compile`, and standard ExUnit flags (`--exclude`, `--include`, `--only`, `--seed`, `--timeout`).
+Supports `--files-from <path>`, `--partitions N` (with `MIX_TEST_PARTITION`), `--failed-out <path>`, `--no-deps-check`, `--no-compile`, and standard ExUnit flags (`--exclude`, `--include`, `--only`, `--seed`, `--timeout`).
 
 ### 2. Merge or incrementally patch manifests
 
 ```console
 # Full merge across shards:
-mix laser_beam_tia.merge --out tmp/tia/manifest.json tmp/tia/*.json
+mix laser_beam_tia.merge --out .laser_beam_tia/manifest.json .laser_beam_tia/*.json
 
 # Incremental post-merge patch (replaces updated test entries + prunes deleted test files):
-mix laser_beam_tia.merge --patch --base tmp/tia/manifest.json --prune-missing \
-  --out tmp/tia/manifest.json tmp/tia/delta.json
+mix laser_beam_tia.merge --patch --base .laser_beam_tia/manifest.json --prune-missing \
+  --out .laser_beam_tia/manifest.json .laser_beam_tia/delta.json
 ```
 
 ### 3. Select impacted tests
 
 ```console
 # Markdown report for GitHub Step Summary (includes Untested-Diff X-Ray & CAUGHT/MISSED accuracy)
-mix laser_beam_tia.select --manifest tmp/tia/manifest.json --base origin/main --format markdown
+mix laser_beam_tia.select --manifest .laser_beam_tia/manifest.json --base origin/main --format markdown
 
 # Structured JSON
-mix laser_beam_tia.select --manifest tmp/tia/manifest.json --base origin/main --format json
+mix laser_beam_tia.select --manifest .laser_beam_tia/manifest.json --base origin/main --format json
 
 # Newline-separated test files ready for `mix test` (auto-routes new tests, drops deleted tests,
-# and outputs `ALL` on repo-wide fallbacks or shallow-clone errors)
-mix laser_beam_tia.select --manifest tmp/tia/manifest.json --base origin/main --format files
+# and outputs `ALL` on repo-wide fallbacks or shallow-clone errors). Add `--fail-closed` in CI
+# so unexpected errors emit `ALL` instead of failing selection, and `--summary-out` to write the
+# Markdown summary in the same single pass.
+mix laser_beam_tia.select --manifest .laser_beam_tia/manifest.json --base origin/main \
+  --format files --fail-closed --summary-out "$GITHUB_STEP_SUMMARY"
 
 # Monorepo subdirectory + local pre-push working-tree diff + always-run invariant tests
-mix laser_beam_tia.select --manifest tmp/tia/manifest.json --cwd /path/to/repo \
+mix laser_beam_tia.select --manifest .laser_beam_tia/manifest.json --cwd /path/to/repo \
   --subdir apps/my_app --base origin/main --working-tree \
   --always-run test/architecture_test.exs --format files
 ```
 
 ---
 
-## GitHub Actions Quick Start
+## CI Quick Start (GitHub Actions, GitLab, Buildkite, CircleCI)
 
-> **Important:** Always use `fetch-depth: 0` in `actions/checkout@v4` so `git diff` and `git merge-base` can inspect base commit blobs. If a shallow clone is detected, `laser_beam_tia.select` fails closed to `ALL`.
+For **GitHub Actions**, generate a ready-to-use, self-updating workflow in one command:
 
-```yaml
-# 1. Record per-file manifest on main (or nightly schedule) and cache it:
-- name: Record LaserBeamTia baseline
-  if: github.ref == 'refs/heads/main'
-  env:
-    MIX_ENV: test
-  run: |
-    mix ecto.create --quiet && mix ecto.migrate --quiet
-    mix laser_beam_tia.record --per-file --out tmp/tia/manifest.json
-
-- uses: actions/cache/save@v4
-  if: github.ref == 'refs/heads/main'
-  with:
-    path: tmp/tia/manifest.json
-    key: laser-beam-tia-v3-${{ github.sha }}
-
-# 2. On pull requests, compile once, restore baseline, and run only impacted test files:
-- uses: actions/cache/restore@v4
-  if: github.event_name == 'pull_request'
-  with:
-    path: tmp/tia/manifest.json
-    key: laser-beam-tia-v3-${{ github.base_ref }}
-    restore-keys: |
-      laser-beam-tia-v3-
-
-- name: Run impacted tests
-  if: github.event_name == 'pull_request'
-  env:
-    MIX_ENV: test
-  run: |
-    mix compile
-    if [[ ! -f tmp/tia/manifest.json ]]; then
-      mix test
-      exit 0
-    fi
-    files=$(mix laser_beam_tia.select \
-      --manifest tmp/tia/manifest.json \
-      --base "origin/${{ github.base_ref }}" \
-      --format files)
-    if [[ "$files" == "ALL" ]]; then
-      mix test
-    elif [[ -n "$files" ]]; then
-      echo "$files" | xargs mix test
-    else
-      echo "No impacted tests."
-    fi
+```console
+mix laser_beam_tia.init --ci github --rebuild-schedule weekly
 ```
+
+This creates `.github/workflows/laser_beam_tia.yml` with:
+- **Pull requests:** restores `.laser_beam_tia/manifest.json` from cache, runs only impacted tests (single-pass selection + GitHub Step Summary), and fails closed to full `mix test` on missing manifests or repo-wide changes.
+- **Merges to your default branch:** runs only the tests impacted since the cached manifest's recorded commit (`--base-from-manifest`), incrementally patches `.laser_beam_tia/manifest.json`, prunes deleted test files, and saves a fresh cache entry (serialized via `concurrency:` so back-to-back merges never race).
+- **Optional clean rebuild:** runs on your chosen schedule (`weekly`, `nightly`, or `off`) plus manual `workflow_dispatch`.
+- **Auto-detected Postgres:** if `:ecto_sql` or `:ash_postgres` is in `mix.exs`, the generated workflow automatically provisions Postgres 17 and runs `mix ecto.create` + `mix ecto.migrate`.
+
+> **Important for custom CI pipelines (GitLab, Buildkite, CircleCI, etc.):** Always fetch full git history (e.g. `fetch-depth: 0`) so `git diff` and `git merge-base` can inspect base commit blobs. If a shallow clone is detected, `laser_beam_tia.select` fails closed to `ALL`.
 
 ---
 

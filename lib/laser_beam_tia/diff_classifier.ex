@@ -26,13 +26,17 @@ defmodule LaserBeamTia.DiffClassifier do
     "mix.lock",
     ".tool-versions",
     ".mise.toml",
+    ".gitlab-ci.yml",
     "test/test_helper.exs"
   ]
 
   @default_fallback_prefixes [
     ".github/workflows/",
+    ".buildkite/",
+    ".circleci/",
     "c_src/",
-    "src/"
+    "src/",
+    "native/"
   ]
 
   @type classification :: %{
@@ -250,7 +254,7 @@ defmodule LaserBeamTia.DiffClassifier do
   defp repo_root_fallback(changed_files, extra_fallbacks) do
     Enum.find_value(changed_files, fn file ->
       cond do
-        String.starts_with?(file, ".github/workflows/") ->
+        ci_config_file?(file) ->
           "global fallback path changed: #{file}"
 
         matches_extra_fallback?(file, extra_fallbacks) ->
@@ -262,7 +266,19 @@ defmodule LaserBeamTia.DiffClassifier do
     end)
   end
 
+  defp ci_config_file?(file) do
+    file == ".gitlab-ci.yml" or
+      String.starts_with?(file, ".github/workflows/") or
+      String.starts_with?(file, ".buildkite/") or
+      String.starts_with?(file, ".circleci/")
+  end
+
   defp fallback_reason_for(file, extra_fallbacks) do
+    default_fallback_reason(file) ||
+      prefix_or_extra_fallback_reason(file, extra_fallbacks)
+  end
+
+  defp default_fallback_reason(file) do
     cond do
       file in @default_fallback_exact ->
         "global fallback file changed: #{file}"
@@ -273,18 +289,35 @@ defmodule LaserBeamTia.DiffClassifier do
       String.ends_with?(file, "/test_helper.exs") ->
         "test helper changed: #{file}"
 
-      String.ends_with?(file, "/structure.sql") ->
+      file == "structure.sql" or String.ends_with?(file, "/structure.sql") ->
         "database schema dump changed: #{file}"
 
-      Enum.any?(@default_fallback_prefixes, &String.starts_with?(file, &1)) ->
-        "global fallback path changed: #{file}"
-
-      matches_extra_fallback?(file, extra_fallbacks) ->
-        "custom fallback path changed: #{file}"
+      umbrella_native_file?(file) ->
+        "native source changed: #{file}"
 
       true ->
         nil
     end
+  end
+
+  defp prefix_or_extra_fallback_reason(file, extra_fallbacks) do
+    cond do
+      Enum.any?(@default_fallback_prefixes, &String.starts_with?(file, &1)) ->
+        "global fallback path changed: #{file}"
+
+      matches_extra_fallback?(file, extra_fallbacks) ->
+        "configured fallback path changed: #{file}"
+
+      true ->
+        nil
+    end
+  end
+
+  defp umbrella_native_file?(file) do
+    String.contains?(file, "/c_src/") or
+      String.contains?(file, "/native/") or
+      String.ends_with?(file, ".erl") or
+      String.ends_with?(file, ".hrl")
   end
 
   defp matches_extra_fallback?(file, extra_fallbacks) do

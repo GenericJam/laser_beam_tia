@@ -408,6 +408,7 @@ defmodule LaserBeamTia.AdversarialSoundnessTest do
   test "mix laser_beam_tia.init updates .gitignore idempotently and generates self-updating GitHub workflow" do
     dir = make_tmp_dir("init")
     File.write!(Path.join(dir, ".gitignore"), "_build/\n")
+    File.write!(Path.join(dir, "mix.exs"), "def deps, do: [{:ecto_sql, \"~> 3.13\"}]\n")
 
     ExUnit.CaptureIO.capture_io(fn ->
       Init.run([
@@ -427,9 +428,35 @@ defmodule LaserBeamTia.AdversarialSoundnessTest do
 
     wf = File.read!(Path.join(dir, ".github/workflows/laser_beam_tia.yml"))
     assert wf =~ "23 8 * * 0"
+    assert wf =~ "concurrency:"
+    assert wf =~ "postgres:17"
+    assert wf =~ "mix ecto.create --quiet"
+    assert wf =~ "--fail-closed"
+    assert wf =~ "--base-from-manifest"
+    assert wf =~ "--files-from .laser_beam_tia/selected.txt"
     assert wf =~ "mix laser_beam_tia.merge --patch"
     assert wf =~ "--prune-missing"
     assert wf =~ "--always-run \"test/arch_test.exs\""
+    assert wf =~ "${{ github.run_id }}-${{ github.run_attempt }}"
+
+    # --fail-closed emits ALL and writes summary even when cached manifest is missing/corrupt
+    summary_path = Path.join(dir, "summary.md")
+
+    out =
+      ExUnit.CaptureIO.capture_io(fn ->
+        SelectTask.run([
+          "--manifest",
+          Path.join(dir, "missing.json"),
+          "--fail-closed",
+          "--summary-out",
+          summary_path,
+          "--format",
+          "files"
+        ])
+      end)
+
+    assert String.trim(out) == "ALL"
+    assert File.read!(summary_path) =~ "Full Fallback"
 
     # Second run is idempotent and does not duplicate .gitignore entry
     ExUnit.CaptureIO.capture_io(fn ->

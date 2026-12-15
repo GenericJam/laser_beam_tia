@@ -34,6 +34,7 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
         unit: :string,
         out: :string,
         failed_out: :string,
+        files_from: :string,
         per_file: :boolean,
         apps: :keep,
         ecto_event: :keep,
@@ -46,7 +47,8 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
     per_file? = Keyword.get(opts, :per_file, false)
     apps = parse_apps(opts)
     git_sha = Keyword.get(opts, :git_sha) || Git.head_sha()
-    forwarded = extra_args ++ test_args
+    file_list = read_files_from(Keyword.get(opts, :files_from))
+    forwarded = extra_args ++ test_args ++ file_list
 
     Recorder.enable_coverage_mode()
     start_app(opts)
@@ -249,5 +251,21 @@ defmodule Mix.Tasks.LaserBeamTia.Record do
     |> Enum.map(fn spec ->
       spec |> String.split(",", trim: true) |> Enum.map(&String.to_atom/1)
     end)
+  end
+
+  defp read_files_from(nil), do: []
+  defp read_files_from(""), do: []
+
+  defp read_files_from(path) when is_binary(path) do
+    case File.read(path) do
+      {:ok, raw} ->
+        raw
+        |> String.split(~r/\r?\n/, trim: true)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+
+      {:error, reason} ->
+        Mix.raise("cannot read --files-from #{path}: #{inspect(reason)}")
+    end
   end
 end

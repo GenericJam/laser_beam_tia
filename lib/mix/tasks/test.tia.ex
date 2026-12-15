@@ -174,7 +174,7 @@ defmodule Mix.Tasks.Test.Tia do
     current_dir = Identifiers.canonical_path(File.cwd!())
     cwd = Git.root(current_dir) || current_dir
     subdir = Keyword.get(opts, :subdir) || detect_subdir(cwd, current_dir)
-    default_base = Application.get_env(:laser_beam_tia, :base, "origin/main")
+    default_base = Application.get_env(:laser_beam_tia, :base) || Git.default_base_ref(cwd)
     ci? = Keyword.get(opts, :ci, false)
 
     %{

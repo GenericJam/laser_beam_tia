@@ -5,6 +5,20 @@ All notable changes to `laser_beam_tia` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-15
+
+### Added
+- **Zero-toil CI & scale hardening:**
+  - `mix laser_beam_tia.init --ci github` now uses unique cache save keys (`...-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}`), serializes base-branch updates via `concurrency:` (no merge-to-main patch races), auto-detects `:ecto_sql` / `:ash_postgres` to include Postgres 17 + `ecto.create`/`ecto.migrate`, and diffs post-merge updates from `manifest.git_sha` (`--base-from-manifest`) so failed/skipped runs self-heal on the next merge.
+  - Added `--fail-closed`, `--summary-out`, and `--base-from-manifest` to `mix laser_beam_tia.select` (also reading `config :laser_beam_tia` defaults), and `--files-from` to `mix laser_beam_tia.record` (immune to `xargs` `ARG_MAX` clobbering and spaces in filenames).
+  - Auto-detects default Git base ref (`origin/HEAD` → `origin/main` → `origin/master` → `HEAD`) in `mix test.tia` and `mix laser_beam_tia.select`.
+  - Added `.gitlab-ci.yml`, `.buildkite/`, `.circleci/`, umbrella `c_src/`/`native/`, and `.erl`/`.hrl` to default fail-closed fallbacks.
+
+### Fixed
+- Atomic `LaserBeamTia.Manifest.write!/2` (write temp file + rename) so killed runs never leave half-written JSON.
+- Eliminated `O(N²)` `all_units -- selected` and full-manifest flattening during uncovered-function scanning in `LaserBeamTia.Selector` for 5,000+ file suites.
+- `LaserBeamTia.PerFile` now prints `[i/n]` progress and isolates load/compile errors in individual test files without aborting the entire recording loop.
+
 ## [0.3.1] - 2026-12-15
 
 ### Added

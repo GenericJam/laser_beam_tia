@@ -24,6 +24,23 @@ defmodule LaserBeamTia.Git do
     end
   end
 
+  @doc """
+  Detects the default base git ref for `cwd`: checks `origin/HEAD`, then `origin/main`,
+  `origin/master`, and finally falls back to `HEAD` (for brand-new local repos with no remote).
+  """
+  @spec default_base_ref(String.t()) :: String.t()
+  def default_base_ref(cwd \\ File.cwd!()) do
+    case run_git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], cwd) do
+      {:ok, ref} ->
+        String.trim(ref)
+
+      {:error, _} ->
+        Enum.find(["origin/main", "origin/master", "HEAD"], "HEAD", fn candidate ->
+          match?({:ok, _}, verify_ref(cwd, candidate))
+        end)
+    end
+  end
+
   @doc "Resolves the merge-base commit SHA of `base` and `head`, or falls back to `base`."
   @spec merge_base(String.t(), String.t(), String.t()) :: String.t()
   def merge_base(cwd, base, head) when is_binary(base) and is_binary(head) do

@@ -241,7 +241,7 @@ defmodule LaserBeamTia.Selector do
       end)
 
     selected = reasons_by_unit |> Map.keys() |> Enum.sort()
-    skipped = all_units -- selected
+    skipped = Enum.reject(all_units, &Map.has_key?(reasons_by_unit, &1))
 
     selected_test_files =
       collect_selected_test_files(
@@ -335,22 +335,21 @@ defmodule LaserBeamTia.Selector do
   defp find_uncovered_functions([], _units), do: []
 
   defp find_uncovered_functions(changed_funs, units) do
-    has_function_data? =
-      units |> Map.values() |> Enum.any?(fn e -> Map.get(e, :functions, []) != [] end)
+    unit_list = Map.values(units)
 
-    if has_function_data? do
-      covered =
-        units
-        |> Map.values()
-        |> Enum.flat_map(&Map.get(&1, :functions, []))
-        |> MapSet.new()
-
-      changed_funs
-      |> Enum.reject(&MapSet.member?(covered, &1))
-      |> Identifiers.sort_uniq()
+    if Enum.any?(unit_list, &(Map.get(&1, :functions, []) != [])) do
+      unit_list
+      |> Enum.reduce_while(MapSet.new(changed_funs), &drop_covered_functions/2)
+      |> MapSet.to_list()
+      |> Enum.sort()
     else
       []
     end
+  end
+
+  defp drop_covered_functions(entry, acc) do
+    next = Enum.reduce(Map.get(entry, :functions, []), acc, &MapSet.delete(&2, &1))
+    if MapSet.size(next) == 0, do: {:halt, next}, else: {:cont, next}
   end
 
   # Only explicit `"app:key"` entries prove a config key was observed in tests.

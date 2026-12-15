@@ -196,31 +196,47 @@ defmodule LaserBeamTia.PerFile do
 
   defp run_file_loop(test_files, session, cwd) do
     initial_counts = %{total: 0, failures: 0, excluded: 0, skipped: 0}
+    total_files = length(test_files)
 
-    Enum.reduce(test_files, {%{}, initial_counts, []}, fn file, {units, totals, failed} ->
-      abs_file = file |> Path.expand(cwd) |> Identifiers.canonical_path()
-      rel_file = Identifiers.normalize_path(abs_file, cwd)
-
-      Recorder.reset(session)
-      t0 = System.monotonic_time(:millisecond)
-      Code.unrequire_files([abs_file])
-      Code.require_file(abs_file)
-      file_counts = ExUnit.run()
-      duration_ms = max(System.monotonic_time(:millisecond) - t0, 0)
-      record = Recorder.snapshot(session, test_files: [rel_file], duration_ms: duration_ms)
-
-      updated_totals = %{
-        total: totals.total + Map.get(file_counts, :total, 0),
-        failures: totals.failures + Map.get(file_counts, :failures, 0),
-        excluded: totals.excluded + Map.get(file_counts, :excluded, 0),
-        skipped: totals.skipped + Map.get(file_counts, :skipped, 0)
-      }
-
-      updated_failed =
-        if Map.get(file_counts, :failures, 0) > 0, do: [rel_file | failed], else: failed
-
-      {Map.put(units, rel_file, record), updated_totals, updated_failed}
+    test_files
+    |> Enum.with_index(1)
+    |> Enum.reduce({%{}, initial_counts, []}, fn {file, idx}, {units, totals, failed} ->
+      run_single_file(file, idx, total_files, session, cwd, units, totals, failed)
     end)
+  end
+
+  defp run_single_file(file, idx, total_files, session, cwd, units, totals, failed) do
+    abs_file = file |> Path.expand(cwd) |> Identifiers.canonical_path()
+    rel_file = Identifiers.normalize_path(abs_file, cwd)
+    IO.puts("[laser_beam_tia] [#{idx}/#{total_files}] #{rel_file}")
+
+    Recorder.reset(session)
+    t0 = System.monotonic_time(:millisecond)
+    file_counts = execute_test_file(abs_file)
+    duration_ms = max(System.monotonic_time(:millisecond) - t0, 0)
+    record = Recorder.snapshot(session, test_files: [rel_file], duration_ms: duration_ms)
+
+    updated_totals = %{
+      total: totals.total + Map.get(file_counts, :total, 0),
+      failures: totals.failures + Map.get(file_counts, :failures, 0),
+      excluded: totals.excluded + Map.get(file_counts, :excluded, 0),
+      skipped: totals.skipped + Map.get(file_counts, :skipped, 0)
+    }
+
+    updated_failed =
+      if Map.get(file_counts, :failures, 0) > 0, do: [rel_file | failed], else: failed
+
+    {Map.put(units, rel_file, record), updated_totals, updated_failed}
+  end
+
+  defp execute_test_file(abs_file) do
+    Code.unrequire_files([abs_file])
+    Code.require_file(abs_file)
+    ExUnit.run()
+  rescue
+    error ->
+      IO.puts(:stderr, "[laser_beam_tia] error loading #{abs_file}: #{Exception.message(error)}")
+      %{total: 1, failures: 1, excluded: 0, skipped: 0}
   end
 
   defp run_after_suite_callbacks(callbacks, counts) do
