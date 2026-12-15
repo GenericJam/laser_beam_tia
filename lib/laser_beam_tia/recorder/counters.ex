@@ -7,7 +7,13 @@ defmodule LaserBeamTia.Recorder.Counters do
   # (`-unzip/1-anonymous-4-`, `-foo/2-fun-0-`), lifted comprehensions (`-lc`, `-bc`, `-mc`, `-lbc`),
   # SSA/core-fold lifted loops (`-take_random/2-lists^foldl/2-1-`), and inlined helpers.
   @anon_helper_re ~r/^-(?:inlined-)?(.+?)\/(\d+)-/
-  @ignored_meta_funs [{:__info__, 1}, {:module_info, 0}, {:module_info, 1}]
+  @ignored_meta_funs [
+    {:__info__, 1},
+    {:__mock_for__, 0},
+    {:behaviour_info, 1},
+    {:module_info, 0},
+    {:module_info, 1}
+  ]
 
   @type backend :: :function_counters | :call_count
 
