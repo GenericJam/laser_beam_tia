@@ -1,10 +1,12 @@
 # LaserBeamTia
 
 [![CI](https://github.com/Trellys-LLC/laser_beam_tia/actions/workflows/ci.yml/badge.svg)](https://github.com/Trellys-LLC/laser_beam_tia/actions/workflows/ci.yml)
+[![Hex.pm](https://img.shields.io/hexpm/v/laser_beam_tia.svg)](https://hex.pm/packages/laser_beam_tia)
+[![HexDocs](https://img.shields.io/badge/hex-docs-lightgreen.svg)](https://hexdocs.pm/laser_beam_tia)
 
-**BEAM-native Test Impact Analysis (TIA) for ExUnit** — zero runtime dependencies, pure Elixir 1.18+ / OTP 27+.
+**BEAM-native Test Impact Analysis (TIA) for ExUnit** — zero Hex dependencies, pure Elixir 1.18+ / OTP 27+.
 
-`LaserBeamTia` combines **seven deterministic BEAM signals** captured directly inside the Erlang VM with fail-closed AST diffing so your test runs execute only the tests that can actually be affected by a change:
+`LaserBeamTia` combines **seven real BEAM signals** captured directly inside the Erlang VM (no ML guessing) with fail-closed AST diffing so your test runs execute only the tests that can actually be affected by a change:
 
 1. **Exact functions & modules executed (`{Module, fun, arity}`)** — OTP 27+ native JIT `:code.set_coverage_mode(:function_counters)` (~4 ms to read 800+ modules, `<1.4%` ExUnit runtime overhead) paired with fail-closed Elixir AST function diffing (`LaserBeamTia.FunctionDiff`). Editing one `def`/`defp` body inside a hub module selects only tests that reached that function, while failing closed to the whole module on headers, macros, structs, `@compile :inline`, `iex>` doctests, lexical reordering, or new functions.
 2. **Compile-time, export, sibling (`@derive`), and compile-connected dependencies** — reads Elixir's `compile.elixir` manifests (single-app or umbrella) to expand changed macros, structs, behaviours, protocols, `@derive` impls, Ash/Phoenix DSL extensions, and compile-time helper chains transitively.
@@ -53,29 +55,32 @@ LaserBeamTia.ExUnit.maybe_record()
 
 ---
 
-## Real-World Benchmarks (Dogfooded on Production Ash + Ecto Repos)
+## Real-World Benchmarks (Dogfooded on Two Production Ash + Phoenix + Ecto Repos)
 
-Measured on two production Elixir 1.19 / OTP 28 Ash + Ecto repositories — **Grimoire** (`368` test files, `181,267` recorded MFA call edges, `204` compile-graph nodes) and **Trellys Engine** (`4,792` BEAM modules, `2,306` test files, `1,180` compile-graph nodes):
+Measured on two production Elixir 1.19 / OTP 28 repositories — **Grimoire** (`368` test files / `3,959` tests, `181,267` recorded MFA call edges) and **Trellys Engine** (`4,807` BEAM modules, `2,310` test files / `29,906` tests, `915,141` recorded MFA call edges):
 
 | Metric | Measured Result |
 |---|---|
 | JIT counter read across 872 loaded modules | **~4.5 ms** |
-| ExUnit runtime overhead (`120` files / `1,452` tests on `4,792`-module app) | **+0.2 s (+1.4%)** |
-| Manifest merge (`11` shard files → `368` per-file MFA entries) | **<0.5 s** |
-| Full-suite parallel CI baseline vs single-machine inline PR target (Grimoire) | **8.7 min / 27.2 runner-min** → **~2.2 min / ~2.5 runner-min** |
-| Real PR skip rates across 8 consecutive merged PRs (`0` missed failures) | **65.8% – 99.7%** skipped (**71.3%** avg) |
+| ExUnit runtime overhead (`120` files / `1,452` tests on `4,807`-module app) | **+0.2 s (+1.4%)** |
+| Manifest merge (`8` shards → `2,310` per-file MFA entries / `915k` edges) | **2.7 s** |
+| Live single-machine PR → merge vs 6-shard baseline (Grimoire) | **54 runner-min → 2.4 runner-min (-95.5%)** (`61s` PR / `62s` merge queue) |
+| **App 1 (Grimoire, 368 files / 3,959 tests):** 8 consecutive merged PRs (`0` missed failures) | **71.3% avg skip** (`65.8% – 99.7%` on selective PRs) |
+| **App 2 (Trellys Engine, 2,310 files / 29,906 tests):** 14 consecutive merged PRs (replay) | **76.2% avg skip** · **92.6% median skip** · up to **99.5% skip** (`12–28` files in `26–43s` CPU vs `46.9m` full CPU) |
+| **Combined across both apps (22 consecutive merged PRs, incl. full-fallback migrations)** | **~74.4% avg test files skipped** |
 
-Head-to-head **v2 (module-level)** vs **v3 (function-level MFA)** on 8 consecutive merged PRs (`0` missed failures):
+Head-to-head **v2 (module-level)** vs **v3 (function-level MFA)** on 8 consecutive merged Grimoire PRs (`0` missed failures):
 
 | PR | Change | v2 (Module) | v3 (Function MFA) | MFA Gain |
 |---|---|---|---|---|
 | `#321` | CLI script + new test | `1/368` (`99.7%` skip) | **`1/368` (`99.7%` skip)** | — |
-| `#319` | `Walk.Trigger` confidence spectrum | `59/368` (`84.0%` skip) | **`5/368` (`98.6%` skip)** | **`-54` tests (+14.7%)** |
+| `#319` | `Walk.Trigger` confidence spectrum | `59/368` (`84.0%` skip) | **`5/368` (`98.6%` skip)** | **`-54` test files (+14.7%)** |
 | `#313` | System 1 fallback chain | `6/368` (`98.4%` skip) | **`6/368` (`98.4%` skip)** | — |
-| `#314` | `report_broken_check` Findings | `204/368` (`44.6%` skip) | **`108/368` (`70.7%` skip)** | **`-96` tests (+26.1%)** |
+| `#314` | `report_broken_check` Findings | `204/368` (`44.6%` skip) | **`108/368` (`70.7%` skip)** | **`-96` test files (+26.1%)** |
 | `#320` | `Walk.Brief` lean briefs | `111/368` (`69.8%` skip) | **`111/368` (`69.8%` skip)** | Caught **2 untested fns** |
-| `#322` | `SpecialistCouncil` validation | `123/368` (`66.6%` skip) | **`119/368` (`67.7%` skip)** | **`-4` tests (+1.1%)** |
+| `#322` | `SpecialistCouncil` validation | `123/368` (`66.6%` skip) | **`119/368` (`67.7%` skip)** | **`-4` test files (+1.1%)** |
 | `#317` | 45-file `DecisionModel` refactor | `126/368` (`65.8%` skip) | **`126/368` (`65.8%` skip)** | — |
+| `#318` | 22-file Oban check-run migration | `368/368` (`0.0%` skip) | `368/368` (`0.0%` skip) | Legitimate full fallback |
 
 ---
 
