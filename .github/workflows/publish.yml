@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   publish:
@@ -54,11 +55,12 @@ jobs:
           mix docs --warnings-as-errors
 
       - name: Publish package and docs to Hex.pm
+        # Uses Hex.pm Trusted Publishing (OIDC) automatically when HEX_API_KEY is unset.
+        # If you prefer a traditional API key, set HEX_API_KEY in GitHub repo secrets instead.
         env:
           HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
         run: |
           if [ -z "${HEX_API_KEY}" ]; then
-            echo "::error::HEX_API_KEY repository secret is not set. Create a write key with 'mix hex.user key generate' and add it as HEX_API_KEY in GitHub repo secrets."
-            exit 1
+            unset HEX_API_KEY
           fi
           mix hex.publish --yes
