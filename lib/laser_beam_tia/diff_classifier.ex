@@ -61,6 +61,10 @@ defmodule LaserBeamTia.DiffClassifier do
   - `:subdir` — optional monorepo subdirectory prefix (e.g. `"apps/engine"`). Repo-root CI
     fallbacks are checked before scoping paths to `:subdir`.
   - `:fallback_paths` — additional path prefixes or exact filenames that force a full-suite run.
+  - `:ignore_fallback_paths` — exact paths or directory prefixes (ending in `"/"`) that are
+    exempted from triggering a full-suite fallback (e.g. non-harness data files under `test/` or
+    unrelated workflow files). Ignored fallback paths remain in `classification.files` so any test
+    reading them at runtime is still selected.
   """
   @spec classify([String.t()], keyword()) :: classification()
   def classify(changed_files, opts \\ []) when is_list(changed_files) do
@@ -69,10 +73,11 @@ defmodule LaserBeamTia.DiffClassifier do
     head_ref = Keyword.get(opts, :head_ref)
     subdir = normalize_subdir(Keyword.get(opts, :subdir))
     extra_fallbacks = Keyword.get(opts, :fallback_paths, [])
+    ignored_fallbacks = Keyword.get(opts, :ignore_fallback_paths, [])
 
     # Check repo-root CI/build fallbacks BEFORE scoping to `:subdir` so workflow changes
     # never silently vanish in monorepo mode.
-    case repo_root_fallback(changed_files, extra_fallbacks) do
+    case repo_root_fallback(changed_files, extra_fallbacks, ignored_fallbacks) do
       reason when is_binary(reason) ->
         fallback_classification(changed_files, reason)
 
@@ -81,20 +86,18 @@ defmodule LaserBeamTia.DiffClassifier do
         blob_cache = preload_git_blobs(scoped, cwd, base_ref, head_ref, subdir)
         project_cwd = if subdir, do: Path.join(cwd, subdir), else: cwd
 
-        initial = empty_classification(scoped)
+        ctx = %{
+          project_cwd: project_cwd,
+          base_ref: base_ref,
+          head_ref: head_ref,
+          subdir: subdir,
+          extra_fallbacks: extra_fallbacks,
+          ignored_fallbacks: ignored_fallbacks,
+          blob_cache: blob_cache
+        }
 
-        Enum.reduce_while(scoped, initial, fn file, acc ->
-          classify_one(
-            file,
-            acc,
-            project_cwd,
-            base_ref,
-            head_ref,
-            subdir,
-            extra_fallbacks,
-            blob_cache
-          )
-        end)
+        scoped
+        |> Enum.reduce_while(empty_classification(scoped), &classify_one(&1, &2, ctx))
         |> finalize_classification()
     end
   end
@@ -122,41 +125,60 @@ defmodule LaserBeamTia.DiffClassifier do
     end
   end
 
-  defp classify_one(
-         file,
-         acc,
-         project_cwd,
-         base_ref,
-         head_ref,
-         subdir,
-         extra_fallbacks,
-         blob_cache
-       ) do
-    case fallback_reason_for(file, extra_fallbacks) do
-      reason when is_binary(reason) ->
-        {:halt, %{acc | full_fallback_reason: reason}}
+  defp classify_one(file, acc, ctx) do
+    if fallback_ignored?(file, ctx.subdir, ctx.ignored_fallbacks) do
+      classify_non_fallback(file, acc, ctx, true)
+    else
+      case fallback_reason_for(file, ctx.extra_fallbacks) do
+        reason when is_binary(reason) ->
+          {:halt, %{acc | full_fallback_reason: reason}}
 
-      nil ->
-        classify_non_fallback(file, acc, project_cwd, base_ref, head_ref, subdir, blob_cache)
+        nil ->
+          classify_non_fallback(file, acc, ctx, false)
+      end
     end
   end
 
-  defp classify_non_fallback(file, acc, project_cwd, base_ref, head_ref, subdir, blob_cache) do
+  defp classify_non_fallback(file, acc, ctx, ignored_fallback?) do
     cond do
       test_file?(file) ->
         {:cont, %{acc | test_files: [file | acc.test_files]}}
 
-      non_test_exs_under_test?(file) ->
+      non_test_exs_under_test?(file) and not ignored_fallback? ->
         {:halt, %{acc | full_fallback_reason: "test harness helper changed: #{file}"}}
 
       elixir_source_file?(file) ->
-        {:cont, add_file_modules(acc, file, project_cwd, base_ref, head_ref, subdir, blob_cache)}
+        {:cont,
+         add_file_modules(
+           acc,
+           file,
+           ctx.project_cwd,
+           ctx.base_ref,
+           ctx.head_ref,
+           ctx.subdir,
+           ctx.blob_cache
+         )}
 
       config_file?(file) ->
-        classify_config_file(acc, file, project_cwd, base_ref, head_ref, subdir, blob_cache)
+        classify_config_file(
+          acc,
+          file,
+          ctx.project_cwd,
+          ctx.base_ref,
+          ctx.head_ref,
+          ctx.subdir,
+          ctx.blob_cache
+        )
 
       migration_file?(file) ->
-        classify_migration_file(acc, file, project_cwd, head_ref, subdir, blob_cache)
+        classify_migration_file(
+          acc,
+          file,
+          ctx.project_cwd,
+          ctx.head_ref,
+          ctx.subdir,
+          ctx.blob_cache
+        )
 
       true ->
         {:cont, acc}
@@ -251,13 +273,16 @@ defmodule LaserBeamTia.DiffClassifier do
     end
   end
 
-  defp repo_root_fallback(changed_files, extra_fallbacks) do
+  defp repo_root_fallback(changed_files, extra_fallbacks, ignored_fallbacks) do
     Enum.find_value(changed_files, fn file ->
       cond do
+        matches_path_pattern?(file, ignored_fallbacks) ->
+          nil
+
         ci_config_file?(file) ->
           "global fallback path changed: #{file}"
 
-        matches_extra_fallback?(file, extra_fallbacks) ->
+        matches_path_pattern?(file, extra_fallbacks) ->
           "configured fallback path changed: #{file}"
 
         true ->
@@ -305,7 +330,7 @@ defmodule LaserBeamTia.DiffClassifier do
       Enum.any?(@default_fallback_prefixes, &String.starts_with?(file, &1)) ->
         "global fallback path changed: #{file}"
 
-      matches_extra_fallback?(file, extra_fallbacks) ->
+      matches_path_pattern?(file, extra_fallbacks) ->
         "configured fallback path changed: #{file}"
 
       true ->
@@ -320,8 +345,15 @@ defmodule LaserBeamTia.DiffClassifier do
       String.ends_with?(file, ".hrl")
   end
 
-  defp matches_extra_fallback?(file, extra_fallbacks) do
-    Enum.any?(extra_fallbacks, fn pattern ->
+  defp fallback_ignored?(_file, _subdir, []), do: false
+
+  defp fallback_ignored?(file, subdir, ignored_fallbacks) do
+    matches_path_pattern?(file, ignored_fallbacks) or
+      (is_binary(subdir) and matches_path_pattern?(subdir <> "/" <> file, ignored_fallbacks))
+  end
+
+  defp matches_path_pattern?(file, patterns) do
+    Enum.any?(patterns, fn pattern ->
       file == pattern or (String.ends_with?(pattern, "/") and String.starts_with?(file, pattern))
     end)
   end

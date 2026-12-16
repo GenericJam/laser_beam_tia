@@ -68,6 +68,57 @@ defmodule LaserBeamTia.AdversarialSoundnessTest do
     assert dyn_classified.full_fallback_reason =~ "dynamic or unparseable migration"
   end
 
+  test "MigrationDiff fails closed on reassigned @attrs, runtime helper args, repo.query!, and recursion" do
+    reassigned_attr = """
+    defmodule MyApp.Repo.Migrations.ReassignedAttr do
+      use Ecto.Migration
+      @tbl "users"
+      @tbl "admins"
+      def up do
+        execute("ALTER TABLE \#{@tbl} ADD COLUMN x int")
+      end
+    end
+    """
+
+    assert DiffClassifier.extract_migration_tables(reassigned_attr) == []
+
+    runtime_helper_arg = """
+    defmodule MyApp.Repo.Migrations.RuntimeArg do
+      use Ecto.Migration
+      def up do
+        drop_invalid_index(System.get_env("IDX"))
+        create index(:users, [:email])
+      end
+      defp drop_invalid_index(idx), do: execute("DROP INDEX IF EXISTS \#{idx}")
+    end
+    """
+
+    assert DiffClassifier.extract_migration_tables(runtime_helper_arg) == []
+
+    repo_query_in_helper = """
+    defmodule MyApp.Repo.Migrations.HelperQuery do
+      use Ecto.Migration
+      def up do
+        create index(:users, [:email])
+        backfill()
+      end
+      defp backfill, do: repo().query!("UPDATE users SET active = true")
+    end
+    """
+
+    assert DiffClassifier.extract_migration_tables(repo_query_in_helper) == []
+
+    recursive_helper = """
+    defmodule MyApp.Repo.Migrations.RecursiveHelper do
+      use Ecto.Migration
+      def up, do: loop("a")
+      defp loop(x), do: loop(x)
+    end
+    """
+
+    assert DiffClassifier.extract_migration_tables(recursive_helper) == []
+  end
+
   test "Recorder collector survives non-String.Chars config keys without crashing host process" do
     {_res, rec} =
       Recorder.record([apps: [:laser_beam_tia]], fn ->

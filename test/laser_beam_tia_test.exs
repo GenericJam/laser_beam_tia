@@ -386,6 +386,99 @@ defmodule LaserBeamTiaTest do
              ]
     end
 
+    test "resolves static ~S sigils, @constants, views, and single-file defp helpers in migrations" do
+      src = ~S'''
+      defmodule MyApp.Repo.Migrations.AddExpressionIndexes do
+        use Ecto.Migration
+        @disable_ddl_transaction true
+        @calls_idx "call_log_calls_staff_idx"
+        @leads_idx "leads_staff_idx"
+
+        def up do
+          drop_invalid_index(@calls_idx)
+          drop_invalid_index(@leads_idx)
+
+          execute(~S"""
+          CREATE INDEX CONCURRENTLY IF NOT EXISTS call_log_calls_staff_idx
+          ON call_log_calls (tenant_id, started_at DESC)
+          """)
+
+          execute("""
+          CREATE INDEX CONCURRENTLY IF NOT EXISTS #{@leads_idx}
+          ON leads (tenant_id, received_at DESC)
+          """)
+
+          execute("""
+          CREATE OR REPLACE VIEW staff_summary AS
+          SELECT id FROM call_log_calls
+          #{lateral_join("notes")}
+          """)
+        end
+
+        def down do
+          execute("DROP VIEW IF EXISTS staff_summary")
+          execute("DROP INDEX CONCURRENTLY IF EXISTS #{@leads_idx}")
+          execute("DROP INDEX CONCURRENTLY IF EXISTS #{@calls_idx}")
+        end
+
+        defp drop_invalid_index(index_name) do
+          flush()
+
+          execute("""
+          DO $$
+          BEGIN
+            IF EXISTS (
+              SELECT 1 FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+              WHERE c.relname = '#{index_name}' AND NOT i.indisvalid
+            ) THEN
+              EXECUTE 'DROP INDEX IF EXISTS #{index_name}';
+            END IF;
+          END $$;
+          """)
+        end
+
+        defp lateral_join(tbl) do
+          "LEFT JOIN LATERAL (SELECT * FROM #{tbl}) l ON true"
+        end
+      end
+      '''
+
+      assert DiffClassifier.extract_migration_tables(src) == [
+               "call_log_calls",
+               "leads",
+               "notes",
+               "staff_summary"
+             ]
+    end
+
+    test "honors ignore_fallback_paths while keeping ignored files in classification.files" do
+      classified =
+        DiffClassifier.classify(
+          [
+            ".github/workflows/infra-cost-watch.yml",
+            "apps/engine/test/support/credo_baseline.exs"
+          ],
+          subdir: "apps/engine",
+          ignore_fallback_paths: [
+            ".github/workflows/infra-cost-watch.yml",
+            "test/support/credo_baseline.exs"
+          ]
+        )
+
+      assert classified.full_fallback_reason == nil
+      assert classified.files == ["test/support/credo_baseline.exs"]
+
+      # Non-ignored workflows and test helpers still fail closed
+      wf_fallback =
+        DiffClassifier.classify(
+          [".github/workflows/validate.yml"],
+          subdir: "apps/engine",
+          ignore_fallback_paths: [".github/workflows/infra-cost-watch.yml"]
+        )
+
+      assert wf_fallback.full_fallback_reason =~ ".github/workflows/validate.yml"
+    end
+
     test "classifies real git diff via single-pass GitBlobs isolating only the edited config key" do
       dir =
         Path.join(System.tmp_dir!(), "laser_beam_tia_git_#{System.unique_integer([:positive])}")

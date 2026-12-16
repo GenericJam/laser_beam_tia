@@ -7,7 +7,7 @@ defmodule Mix.Tasks.LaserBeamTia.Select do
   units and concrete test files from a merged `LaserBeamTia.Manifest`.
 
   Also reads optional project defaults from `config :laser_beam_tia` (`:base`, `:always_run`,
-  `:fallback_paths`).
+  `:fallback_paths`, `:ignore_fallback_paths`).
 
   ## Usage
 
@@ -48,6 +48,7 @@ defmodule Mix.Tasks.LaserBeamTia.Select do
         failed_units: :string,
         fallback_token: :string,
         fallback_paths: :keep,
+        ignore_fallback_paths: :keep,
         always_run: :keep
       )
 
@@ -85,6 +86,12 @@ defmodule Mix.Tasks.LaserBeamTia.Select do
           CLI.split_csv(opts, :fallback_paths)
       )
 
+    ignore_fallback_paths =
+      Identifiers.sort_uniq(
+        Application.get_env(:laser_beam_tia, :ignore_fallback_paths, []) ++
+          CLI.split_csv(opts, :ignore_fallback_paths)
+      )
+
     always_run_tests =
       Identifiers.sort_uniq(
         Application.get_env(:laser_beam_tia, :always_run, []) ++
@@ -92,7 +99,15 @@ defmodule Mix.Tasks.LaserBeamTia.Select do
       )
 
     classification =
-      classify_git_diff(cwd, base, head, working_tree?, subdir, fallback_paths)
+      classify_git_diff(
+        cwd,
+        base,
+        head,
+        working_tree?,
+        subdir,
+        fallback_paths,
+        ignore_fallback_paths
+      )
 
     Selector.select(manifest, classification,
       cwd: resolve_project_cwd(cwd, subdir),
@@ -114,7 +129,15 @@ defmodule Mix.Tasks.LaserBeamTia.Select do
     end
   end
 
-  defp classify_git_diff(cwd, base, head, working_tree?, subdir, fallback_paths) do
+  defp classify_git_diff(
+         cwd,
+         base,
+         head,
+         working_tree?,
+         subdir,
+         fallback_paths,
+         ignore_fallback_paths
+       ) do
     case Git.changed_files(cwd, base, head, working_tree?) do
       {:ok, changed_files} ->
         diff_base = if working_tree?, do: base, else: Git.merge_base(cwd, base, head)
@@ -124,7 +147,8 @@ defmodule Mix.Tasks.LaserBeamTia.Select do
           base_ref: diff_base,
           head_ref: head,
           subdir: subdir,
-          fallback_paths: fallback_paths
+          fallback_paths: fallback_paths,
+          ignore_fallback_paths: ignore_fallback_paths
         )
 
       {:fallback, reason} ->

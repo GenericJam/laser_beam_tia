@@ -57,7 +57,8 @@ defmodule Mix.Tasks.Test.Tia do
         dry_run: :boolean,
         subdir: :string,
         always_run: :keep,
-        fallback_paths: :keep
+        fallback_paths: :keep,
+        ignore_fallback_paths: :keep
       )
 
     manifest_path = Keyword.get(opts, :manifest, @default_manifest)
@@ -185,6 +186,7 @@ defmodule Mix.Tasks.Test.Tia do
       ci?: ci?,
       head: if(ci?, do: Keyword.get(opts, :head, "HEAD"), else: nil),
       fallback_paths: merge_config_list(:fallback_paths, opts),
+      ignore_fallback_paths: merge_config_list(:ignore_fallback_paths, opts),
       always_run_tests: merge_config_list(:always_run, opts)
     }
   end
@@ -199,7 +201,8 @@ defmodule Mix.Tasks.Test.Tia do
           base_ref: diff_base,
           head_ref: ctx.head,
           subdir: ctx.subdir,
-          fallback_paths: ctx.fallback_paths
+          fallback_paths: ctx.fallback_paths,
+          ignore_fallback_paths: ctx.ignore_fallback_paths
         )
 
       {:fallback, reason} ->
