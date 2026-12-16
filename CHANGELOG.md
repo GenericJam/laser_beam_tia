@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **`--ignore-fallback-paths` / `:ignore_fallback_paths`**: Optional exact paths or directory prefixes (on `DiffClassifier.classify/2`, `mix laser_beam_tia.select`, `mix test.tia`, and `config :laser_beam_tia`) that opt non-harness data files (e.g. `test/support/credo_baseline.exs`) or unrelated workflow files out of forcing full-suite fallbacks, while keeping them in `classification.files` so runtime `files_read` matching still selects dependent tests.
-- **SQL view DDL extraction**: `LaserBeamTia.SqlTables.extract/1` now extracts `CREATE [OR REPLACE] [MATERIALIZED] VIEW` and `DROP [MATERIALIZED] VIEW` names and ignores `LATERAL` / `pg_timezone_names`.
+- **SQL view DDL extraction**: `LaserBeamTia.Recorder.extract_tables/1` (and migration SQL parsing) now extracts `CREATE [OR REPLACE] [MATERIALIZED] VIEW` and `DROP [MATERIALIZED] VIEW` names and ignores `LATERAL` / `pg_timezone_names`.
 
 ### Fixed
 - **Static SQL & helper resolution in Ecto migrations (`MigrationDiff`)**: Resolves literal `~S`/`~s` sigil strings, single-assignment module `@constants`, static string concatenation/interpolation, and single-file private helpers (e.g. `drop_invalid_index(@idx)` and `LATERAL` join helpers) without forcing a full-suite fallback — while still failing closed on runtime arguments, reassigned `@attrs`, `repo().query!`, or unbounded recursion.
