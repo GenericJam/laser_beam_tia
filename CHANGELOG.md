@@ -5,6 +5,11 @@ All notable changes to `laser_beam_tia` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Single-tag `:exclude` from a test helper**: `mix laser_beam_tia.record --per-file` (also used by `mix test.tia --record` and `--update`) kept `ExUnit.start(exclude: :slow)` from `test/test_helper.exs` as a bare atom, while `mix test` turns it into a list. Code that reads `ExUnit.configuration()[:exclude]` as a list (for example `tag in exclude` in a `setup_all`) raised, so those files recorded no tests, and passing `--exclude` crashed with `ArgumentError`. `PerFile` now always leaves a list in `:exclude`, as `mix test` does.
+
 ## [0.3.7] - 2026-12-16
 
 ### Added
